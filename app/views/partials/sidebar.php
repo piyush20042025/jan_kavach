@@ -67,7 +67,7 @@
                 </a>
             <?php endif; ?>
 
-            <?php if (can('beneficiary.document')): ?>
+            <?php if (false && can('beneficiary.document')): ?>
                 <a class="jk-nav-link <?= nav_active('/documents/pending', true) ?>" href="<?= e(url('/documents/pending')) ?>">
                     <i class="bi bi-folder-check"></i><span>Document Verification</span>
                 </a>
@@ -78,7 +78,7 @@
         <?php if (can_any(['application.view', 'followup.view'])): ?>
             <div class="jk-nav-section">Delivery</div>
 
-            <?php if (can('application.view')): ?>
+            <?php if (false && can('application.view')): ?>
                 <a class="jk-nav-link <?= nav_active('/applications') ?>" href="<?= e(url('/applications')) ?>">
                     <i class="bi bi-file-earmark-text"></i><span>Applications</span>
                 </a>

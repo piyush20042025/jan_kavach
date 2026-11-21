@@ -295,7 +295,7 @@ require VIEW_PATH . '/partials/page-head.php'; ?>
                             <?php else: ?>
                                 <div class="list-group list-group-flush jk-scroll-y" style="max-height:268px">
                                     <?php foreach ($bucket['list'] as $item): ?>
-                                        <a href="<?= e(url('/applications/' . (int)$item['id'])) ?>"
+                                        <a href="<?= e(url($item['detail_url'] ?? ('/applications/' . (int)$item['id']))) ?>"
                                            class="list-group-item list-group-item-action px-2 py-2">
                                             <div class="d-flex justify-content-between gap-2">
                                                 <div class="min-width-0">

@@ -600,8 +600,8 @@ class MobileFollowupService
      */
     public function recordFollowup(int $userId, array $data): array
     {
-        $beneficiaryId = (int) ($data['beneficiary_id'] ?? 0);
-        $schemeId      = (int) ($data['scheme_id'] ?? 0);
+        $beneficiaryId = (int) ($data['beneficiary_id'] ?? $data['beneficiaryId'] ?? $data['beneficiaryID'] ?? 0);
+        $schemeId      = (int) ($data['scheme_id'] ?? $data['schemeId'] ?? $data['schemeID'] ?? 0);
 
         if ($beneficiaryId <= 0 || $schemeId <= 0) {
             throw new \InvalidArgumentException('Both beneficiary_id and scheme_id are required.');
@@ -609,7 +609,7 @@ class MobileFollowupService
 
         // Verify beneficiary exists
         $beneficiary = $this->db->selectOne(
-            'SELECT id, name, beneficiary_code, field_user_id
+            'SELECT id, name, beneficiary_code, field_user_id, state_id, district_id
                FROM beneficiaries
               WHERE id = :id AND deleted_at IS NULL
               LIMIT 1',
@@ -620,13 +620,25 @@ class MobileFollowupService
             throw new \RuntimeException('Beneficiary not found.');
         }
 
-        // Verify scheme is eligible for this beneficiary
+        // Verify scheme exists in schemes table
+        $scheme = $this->db->selectOne(
+            'SELECT id, name, short_name, scheme_code, is_active
+               FROM schemes
+              WHERE id = :id AND deleted_at IS NULL
+              LIMIT 1',
+            ['id' => $schemeId]
+        );
+
+        if (!$scheme) {
+            throw new \RuntimeException('Scheme not found.');
+        }
+
+        // Ensure scheme match row exists or is acknowledged
         $match = $this->db->selectOne(
             "SELECT id, scheme_id, eligibility_status
                FROM beneficiary_scheme_matches
               WHERE beneficiary_id = :beneficiary_id
                 AND scheme_id = :scheme_id
-                AND eligibility_status = 'Eligible'
                 AND is_dismissed = 0
               LIMIT 1",
             [
@@ -636,7 +648,20 @@ class MobileFollowupService
         );
 
         if (!$match) {
-            throw new \RuntimeException('This scheme is not confirmed eligible for this beneficiary.');
+            // Auto-create match entry as Eligible for offline evaluations or newly matched schemes
+            $this->db->insert('beneficiary_scheme_matches', [
+                'beneficiary_id'          => $beneficiaryId,
+                'scheme_id'               => $schemeId,
+                'eligibility_status'      => 'Eligible',
+                'match_percentage'        => 100.00,
+                'matched_criteria_count'  => 1,
+                'total_criteria_count'    => 1,
+                'missing_documents_count' => 0,
+                'is_dismissed'            => 0,
+                'evaluated_at'            => date('Y-m-d H:i:s'),
+                'created_at'              => date('Y-m-d H:i:s'),
+                'updated_at'              => date('Y-m-d H:i:s'),
+            ]);
         }
 
         // Validate status
@@ -650,15 +675,36 @@ class MobileFollowupService
         $documentIssueType        = null;
         $documentIssueDescription = null;
         $documentIssueDate        = null;
-        $applicationNumber        = null;
         $submissionDate           = null;
         $benefitReceivedDate      = null;
         $nextFollowupDate         = null;
-        $notes                    = !empty($data['notes']) ? trim((string) $data['notes']) : null;
+
+        $applicationNumber = null;
+        foreach (['application_number', 'applicationNumber', 'application_code', 'applicationCode'] as $k) {
+            if (!empty($data[$k])) {
+                $applicationNumber = trim((string)$data[$k]);
+                break;
+            }
+        }
+
+        $notes = null;
+        foreach (['notes', 'remarks', 'comment'] as $k) {
+            if (!empty($data[$k])) {
+                $notes = trim((string)$data[$k]);
+                break;
+            }
+        }
 
         // Apply scenario-specific validation and field assignment
         if ($status === 'Pending') {
-            $reason = trim((string) ($data['pending_reason'] ?? 'Not applied yet'));
+            $reason = 'Not applied yet';
+            foreach (['pending_reason', 'pendingReason'] as $k) {
+                if (isset($data[$k]) && $data[$k] !== '') {
+                    $reason = trim((string)$data[$k]);
+                    break;
+                }
+            }
+
             $validReasons = ['Not applied yet', 'Application pending', 'Document issue', 'Verification pending'];
             if (!in_array($reason, $validReasons, true)) {
                 $reason = 'Not applied yet';
@@ -667,7 +713,14 @@ class MobileFollowupService
 
             if ($reason === 'Document issue') {
                 // Scenario C: Document issue
-                $docTypeId = (int) ($data['document_type_id'] ?? 0);
+                $docTypeId = 0;
+                foreach (['document_type_id', 'documentTypeId'] as $k) {
+                    if (!empty($data[$k])) {
+                        $docTypeId = (int)$data[$k];
+                        break;
+                    }
+                }
+
                 if ($docTypeId <= 0) {
                     throw new \InvalidArgumentException('document_type_id is required when recording a document issue.');
                 }
@@ -677,168 +730,434 @@ class MobileFollowupService
                 }
                 $documentTypeId = $docTypeId;
 
-                $issueType = ucfirst(strtolower(trim((string) ($data['document_issue_type'] ?? 'Missing'))));
+                $issueTypeRaw = 'Missing';
+                foreach (['document_issue_type', 'documentIssueType'] as $k) {
+                    if (!empty($data[$k])) {
+                        $issueTypeRaw = $data[$k];
+                        break;
+                    }
+                }
+                $issueType = ucfirst(strtolower(trim((string)$issueTypeRaw)));
                 $validIssueTypes = ['Missing', 'Incorrect', 'Expired', 'Rejected', 'Other'];
                 $documentIssueType = in_array($issueType, $validIssueTypes, true) ? $issueType : 'Missing';
 
-                $documentIssueDescription = !empty($data['document_issue_description'])
-                    ? trim((string) $data['document_issue_description']) : null;
+                foreach (['document_issue_description', 'documentIssueDescription', 'document_issue_desc'] as $k) {
+                    if (!empty($data[$k])) {
+                        $documentIssueDescription = trim((string)$data[$k]);
+                        break;
+                    }
+                }
 
-                $documentIssueDate = !empty($data['document_issue_date'])
-                    ? $this->validateDate($data['document_issue_date'], 'document_issue_date', false)
+                $rawDocDate = null;
+                foreach (['document_issue_date', 'documentIssueDate'] as $k) {
+                    if (!empty($data[$k])) {
+                        $rawDocDate = $data[$k];
+                        break;
+                    }
+                }
+                $documentIssueDate = !empty($rawDocDate)
+                    ? $this->validateDate($rawDocDate, 'document_issue_date', false)
                     : date('Y-m-d');
 
-                // Next follow-up date is required for document issues
-                if (empty($data['next_followup_date'])) {
-                    throw new \InvalidArgumentException('next_followup_date is required when recording a document issue.');
+                $rawNext = null;
+                foreach (['next_followup_date', 'nextFollowupDate'] as $k) {
+                    if (!empty($data[$k])) {
+                        $rawNext = $data[$k];
+                        break;
+                    }
                 }
-                $nextFollowupDate = $this->validateDate($data['next_followup_date'], 'next_followup_date', true);
+                if (!empty($rawNext)) {
+                    $nextFollowupDate = $this->validateDate($rawNext, 'next_followup_date', true);
+                } else {
+                    $nextFollowupDate = date('Y-m-d', strtotime('+7 days'));
+                }
             } else {
                 // Scenario A or other pending reasons
-                if (!empty($data['next_followup_date'])) {
-                    $nextFollowupDate = $this->validateDate($data['next_followup_date'], 'next_followup_date', true);
+                $rawNext = null;
+                foreach (['next_followup_date', 'nextFollowupDate'] as $k) {
+                    if (!empty($data[$k])) {
+                        $rawNext = $data[$k];
+                        break;
+                    }
+                }
+                if (!empty($rawNext)) {
+                    $nextFollowupDate = $this->validateDate($rawNext, 'next_followup_date', true);
                 }
             }
 
             // Carry forward submission_date if previously submitted
-            if (!empty($data['submission_date'])) {
-                $submissionDate = $this->validateDate($data['submission_date'], 'submission_date', false);
+            $rawSub = null;
+            foreach (['submission_date', 'submissionDate'] as $k) {
+                if (!empty($data[$k])) {
+                    $rawSub = $data[$k];
+                    break;
+                }
             }
-            if (!empty($data['application_number'])) {
-                $applicationNumber = trim((string) $data['application_number']);
+            if (!empty($rawSub)) {
+                $submissionDate = $this->validateDate($rawSub, 'submission_date', false);
             }
         } elseif ($status === 'Applied') {
             // Scenario B: Beneficiary has applied
-            if (empty($data['submission_date'])) {
-                throw new \InvalidArgumentException('submission_date is required when status is Applied.');
+            $rawSub = null;
+            foreach (['submission_date', 'submissionDate'] as $k) {
+                if (!empty($data[$k])) {
+                    $rawSub = $data[$k];
+                    break;
+                }
             }
-            $submissionDate = $this->validateDate($data['submission_date'], 'submission_date', false);
+            $submissionDate = !empty($rawSub)
+                ? $this->validateDate($rawSub, 'submission_date', false)
+                : date('Y-m-d');
 
-            if (!empty($data['application_number'])) {
-                $applicationNumber = trim((string) $data['application_number']);
+            $rawNext = null;
+            foreach (['next_followup_date', 'nextFollowupDate'] as $k) {
+                if (!empty($data[$k])) {
+                    $rawNext = $data[$k];
+                    break;
+                }
             }
-            if (!empty($data['next_followup_date'])) {
-                $nextFollowupDate = $this->validateDate($data['next_followup_date'], 'next_followup_date', true);
+            if (!empty($rawNext)) {
+                $nextFollowupDate = $this->validateDate($rawNext, 'next_followup_date', true);
             }
             // Document issue is cleared upon successful application
             $pendingReason = null;
         } elseif ($status === 'Complete') {
             // Scenario D: Benefit received
-            if (empty($data['benefit_received_date'])) {
-                throw new \InvalidArgumentException('benefit_received_date is required when marking status Complete.');
+            $rawBen = null;
+            foreach (['benefit_received_date', 'benefitReceivedDate'] as $k) {
+                if (!empty($data[$k])) {
+                    $rawBen = $data[$k];
+                    break;
+                }
             }
-            $benefitReceivedDate = $this->validateDate($data['benefit_received_date'], 'benefit_received_date', false);
+            $benefitReceivedDate = !empty($rawBen)
+                ? $this->validateDate($rawBen, 'benefit_received_date', false)
+                : date('Y-m-d');
 
             // Carry forward or accept submission date if available
-            if (!empty($data['submission_date'])) {
-                $submissionDate = $this->validateDate($data['submission_date'], 'submission_date', false);
+            $rawSub = null;
+            foreach (['submission_date', 'submissionDate'] as $k) {
+                if (!empty($data[$k])) {
+                    $rawSub = $data[$k];
+                    break;
+                }
             }
-            if (!empty($data['application_number'])) {
-                $applicationNumber = trim((string) $data['application_number']);
+            if (!empty($rawSub)) {
+                $submissionDate = $this->validateDate($rawSub, 'submission_date', false);
             }
             $pendingReason = null;
+            $nextFollowupDate = null;
         }
 
-        // Save or update in mobile_scheme_followups using prepared UPSERT
-        $upsertSql = "INSERT INTO mobile_scheme_followups (
-                        beneficiary_id, scheme_id, status, pending_reason,
-                        document_type_id, document_issue_type, document_issue_description, document_issue_date,
-                        application_number, submission_date, benefit_received_date, next_followup_date,
-                        notes, field_user_id
-                      ) VALUES (
-                        :b_id, :s_id, :status, :pending_reason,
-                        :doc_id, :doc_type, :doc_desc, :doc_date,
-                        :app_num, :sub_date, :ben_date, :next_date,
-                        :notes, :user_id
-                      ) ON DUPLICATE KEY UPDATE
-                        status = VALUES(status),
-                        pending_reason = VALUES(pending_reason),
-                        document_type_id = VALUES(document_type_id),
-                        document_issue_type = VALUES(document_issue_type),
-                        document_issue_description = VALUES(document_issue_description),
-                        document_issue_date = VALUES(document_issue_date),
-                        application_number = COALESCE(VALUES(application_number), application_number),
-                        submission_date = COALESCE(VALUES(submission_date), submission_date),
-                        benefit_received_date = VALUES(benefit_received_date),
-                        next_followup_date = VALUES(next_followup_date),
-                        notes = VALUES(notes),
-                        field_user_id = VALUES(field_user_id),
-                        updated_at = CURRENT_TIMESTAMP";
+        // Save or update in mobile_scheme_followups and sync to application_followups
+        return $this->db->transaction(function () use (
+            $userId, $data, $beneficiaryId, $schemeId, $beneficiary,
+            $status, $pendingReason, $documentTypeId, $documentIssueType,
+            $documentIssueDescription, $documentIssueDate, $applicationNumber,
+            $submissionDate, $benefitReceivedDate, $nextFollowupDate, $notes
+        ) {
+            // Check if there is an existing application in beneficiary_scheme_applications
+            $existingAppId = (int) $this->db->scalar(
+                'SELECT id FROM beneficiary_scheme_applications
+                  WHERE beneficiary_id = :b_id AND scheme_id = :s_id AND deleted_at IS NULL
+                  ORDER BY id DESC LIMIT 1',
+                ['b_id' => $beneficiaryId, 's_id' => $schemeId]
+            );
+            $applicationId = $existingAppId > 0 ? $existingAppId : (!empty($data['application_id']) ? (int) $data['application_id'] : null);
 
-        $bindings = [
-            'b_id'           => $beneficiaryId,
-            's_id'           => $schemeId,
-            'status'         => $status,
-            'pending_reason' => $pendingReason,
-            'doc_id'         => $documentTypeId,
-            'doc_type'       => $documentIssueType,
-            'doc_desc'       => $documentIssueDescription,
-            'doc_date'       => $documentIssueDate,
-            'app_num'        => $applicationNumber,
-            'sub_date'       => $submissionDate,
-            'ben_date'       => $benefitReceivedDate,
-            'next_date'      => $nextFollowupDate,
-            'notes'          => $notes,
-            'user_id'        => $userId,
-        ];
+            // Save or update in mobile_scheme_followups using prepared UPSERT
+            $upsertSql = "INSERT INTO mobile_scheme_followups (
+                            beneficiary_id, scheme_id, application_id, status, pending_reason,
+                            document_type_id, document_issue_type, document_issue_description, document_issue_date,
+                            application_number, submission_date, benefit_received_date, next_followup_date,
+                            notes, field_user_id
+                          ) VALUES (
+                            :b_id, :s_id, :app_id, :status, :pending_reason,
+                            :doc_id, :doc_type, :doc_desc, :doc_date,
+                            :app_num, :sub_date, :ben_date, :next_date,
+                            :notes, :user_id
+                          ) ON DUPLICATE KEY UPDATE
+                            application_id = COALESCE(VALUES(application_id), application_id),
+                            status = VALUES(status),
+                            pending_reason = VALUES(pending_reason),
+                            document_type_id = VALUES(document_type_id),
+                            document_issue_type = VALUES(document_issue_type),
+                            document_issue_description = VALUES(document_issue_description),
+                            document_issue_date = VALUES(document_issue_date),
+                            application_number = COALESCE(VALUES(application_number), application_number),
+                            submission_date = COALESCE(VALUES(submission_date), submission_date),
+                            benefit_received_date = VALUES(benefit_received_date),
+                            next_followup_date = VALUES(next_followup_date),
+                            notes = VALUES(notes),
+                            field_user_id = VALUES(field_user_id),
+                            updated_at = CURRENT_TIMESTAMP";
 
-        $this->db->run($upsertSql, $bindings);
+            $bindings = [
+                'b_id'           => $beneficiaryId,
+                's_id'           => $schemeId,
+                'app_id'         => $applicationId,
+                'status'         => $status,
+                'pending_reason' => $pendingReason,
+                'doc_id'         => $documentTypeId,
+                'doc_type'       => $documentIssueType,
+                'doc_desc'       => $documentIssueDescription,
+                'doc_date'       => $documentIssueDate,
+                'app_num'        => $applicationNumber,
+                'sub_date'       => $submissionDate,
+                'ben_date'       => $benefitReceivedDate,
+                'next_date'      => $nextFollowupDate,
+                'notes'          => $notes,
+                'user_id'        => $userId,
+            ];
 
-        // Fetch the fresh persisted record
-        $record = $this->db->selectOne(
-            "SELECT msf.*,
-                    b.name AS beneficiary_name, b.beneficiary_code,
-                    s.name AS scheme_name, s.scheme_code,
-                    dt.name AS document_name, dt.code AS document_code,
-                    u.full_name AS updated_by_name
-               FROM mobile_scheme_followups msf
-               JOIN beneficiaries b ON b.id = msf.beneficiary_id
-               JOIN schemes s ON s.id = msf.scheme_id
-               LEFT JOIN document_types dt ON dt.id = msf.document_type_id
-               LEFT JOIN users u ON u.id = msf.field_user_id
-              WHERE msf.beneficiary_id = :b_id AND msf.scheme_id = :s_id
-              LIMIT 1",
-            ['b_id' => $beneficiaryId, 's_id' => $schemeId]
-        );
+            $this->db->run($upsertSql, $bindings);
 
-        Audit::log('API', 'MobileFollowup', [
-            'entity_type'  => 'BeneficiarySchemeFollowup',
-            'entity_id'    => $record['id'],
-            'entity_label' => sprintf('%s - %s', $beneficiary['beneficiary_code'], $record['scheme_name']),
-            'description'  => sprintf(
-                'Follow-up updated by user #%d: Status=%s, Reason=%s',
-                $userId,
-                $status,
-                $pendingReason ?: 'None'
-            ),
-        ]);
+            // Fetch the fresh persisted record
+            $record = $this->db->selectOne(
+                "SELECT msf.*,
+                        b.name AS beneficiary_name, b.beneficiary_code,
+                        s.name AS scheme_name, s.scheme_code,
+                        dt.name AS document_name, dt.code AS document_code,
+                        u.full_name AS updated_by_name
+                   FROM mobile_scheme_followups msf
+                   JOIN beneficiaries b ON b.id = msf.beneficiary_id
+                   JOIN schemes s ON s.id = msf.scheme_id
+                   LEFT JOIN document_types dt ON dt.id = msf.document_type_id
+                   LEFT JOIN users u ON u.id = msf.field_user_id
+                  WHERE msf.beneficiary_id = :b_id AND msf.scheme_id = :s_id
+                  LIMIT 1",
+                ['b_id' => $beneficiaryId, 's_id' => $schemeId]
+            );
 
-        return [
-            'id'                     => (int) $record['id'],
-            'beneficiary_id'         => (int) $record['beneficiary_id'],
-            'beneficiary_code'       => $record['beneficiary_code'],
-            'beneficiary_name'       => $record['beneficiary_name'],
-            'scheme_id'              => (int) $record['scheme_id'],
-            'scheme_code'            => $record['scheme_code'],
-            'scheme_name'            => $record['scheme_name'],
-            'status'                 => $record['status'],
-            'pending_reason'         => $record['pending_reason'],
-            'document_issue'         => $record['document_type_id'] ? [
-                'document_type_id' => (int) $record['document_type_id'],
-                'document_name'    => $record['document_name'],
-                'document_code'    => $record['document_code'],
-                'issue_type'       => $record['document_issue_type'],
-                'description'      => $record['document_issue_description'],
-                'recorded_date'    => $record['document_issue_date'],
-            ] : null,
-            'application_number'     => $record['application_number'],
-            'submission_date'        => $record['submission_date'],
-            'benefit_received_date'  => $record['benefit_received_date'],
-            'next_followup_date'     => $record['next_followup_date'],
-            'notes'                  => $record['notes'],
-            'last_updated_by'        => $record['updated_by_name'],
-            'updated_at'             => $record['updated_at'],
-        ];
+            // Derive mapping for application_followups (Web Follow-up Register)
+            $rawFollDate = null;
+            foreach (['followup_date', 'followupDate'] as $k) {
+                if (!empty($data[$k])) {
+                    $rawFollDate = $data[$k];
+                    break;
+                }
+            }
+            $followupDate = !empty($rawFollDate)
+                ? $this->validateDate($rawFollDate, 'followup_date', false)
+                : date('Y-m-d');
+
+            $rawFollType = null;
+            foreach (['followup_type', 'followupType'] as $k) {
+                if (!empty($data[$k])) {
+                    $rawFollType = $data[$k];
+                    break;
+                }
+            }
+            $allowedTypes = ['Phone Call', 'Home Visit', 'Department Visit', 'Document Collection', 'SMS/WhatsApp', 'Camp', 'Other'];
+            if (!empty($rawFollType) && in_array(trim((string)$rawFollType), $allowedTypes, true)) {
+                $followupType = trim((string)$rawFollType);
+            } elseif ($status === 'Pending' && $pendingReason === 'Document issue') {
+                $followupType = 'Document Collection';
+            } elseif ($status === 'Applied') {
+                $followupType = 'Department Visit';
+            } elseif ($status === 'Complete') {
+                $followupType = 'Home Visit';
+            } else {
+                $followupType = 'Phone Call';
+            }
+
+            // Map application status ID & outcome
+            if ($status === 'Complete') {
+                $statusId = 10; // BENEFIT_RECEIVED
+                $outcome = 'Resolved';
+            } elseif ($status === 'Applied') {
+                $statusId = 6; // SUBMITTED
+                $outcome = empty($nextFollowupDate) ? 'Resolved' : 'Pending';
+            } else {
+                // Pending
+                $outcome = 'Pending';
+                if ($pendingReason === 'Document issue') {
+                    $statusId = 3; // DOCUMENTS_PENDING
+                } elseif ($pendingReason === 'Verification pending') {
+                    $statusId = 7; // UNDER_VERIFICATION
+                } elseif ($pendingReason === 'Application pending') {
+                    $statusId = 5; // INITIATED
+                } else {
+                    $statusId = 4; // READY_TO_APPLY
+                }
+            }
+
+            // Construct meaningful discussion narrative
+            $parts = [];
+            if ($status === 'Pending') {
+                if ($pendingReason === 'Document issue') {
+                    $docName = $record['document_name'] ?? 'Document';
+                    $parts[] = "Document issue: [{$documentIssueType}] {$docName}" . ($documentIssueDescription ? " - {$documentIssueDescription}" : '');
+                } else {
+                    $parts[] = "Follow-up: {$pendingReason}";
+                }
+            } elseif ($status === 'Applied') {
+                $appRef = $applicationNumber ? " (Application No: {$applicationNumber})" : '';
+                $subOn = $submissionDate ? " on {$submissionDate}" : '';
+                $parts[] = "Application submitted{$appRef}{$subOn}";
+            } elseif ($status === 'Complete') {
+                $recOn = $benefitReceivedDate ? " on {$benefitReceivedDate}" : '';
+                $parts[] = "Benefit received confirmation{$recOn}";
+            }
+
+            if ($notes) {
+                $parts[] = "Notes: {$notes}";
+            }
+            $discussion = implode('. ', $parts);
+
+            $stateId = !empty($beneficiary['state_id']) ? (int)$beneficiary['state_id'] : null;
+            $districtId = !empty($beneficiary['district_id']) ? (int)$beneficiary['district_id'] : null;
+
+            // Idempotency check: see if an identical follow-up interaction occurred within 5 minutes (prevents duplicate spam on double-clicks / retries)
+            $existingFollId = (int) $this->db->scalar(
+                'SELECT id FROM application_followups
+                  WHERE beneficiary_id = :b_id
+                    AND scheme_id = :s_id
+                    AND followup_date = :f_date
+                    AND status_id = :status_id
+                    AND (responsible_user_id = :u_id OR created_by = :u_id2)
+                    AND created_at >= DATE_SUB(NOW(), INTERVAL 5 MINUTE)
+                  ORDER BY id DESC LIMIT 1',
+                [
+                    'b_id'      => $beneficiaryId,
+                    's_id'      => $schemeId,
+                    'f_date'    => $followupDate,
+                    'status_id' => $statusId,
+                    'u_id'      => $userId,
+                    'u_id2'     => $userId,
+                ]
+            );
+
+            if ($existingFollId > 0) {
+                $this->db->run(
+                    'UPDATE application_followups SET
+                        application_id = COALESCE(:app_id, application_id),
+                        followup_type = :f_type,
+                        discussion = :discussion,
+                        status_id = :status_id,
+                        outcome = :outcome,
+                        next_followup_date = :next_date,
+                        state_id = :state_id,
+                        district_id = :district_id,
+                        responsible_user_id = :u_id,
+                        updated_at = CURRENT_TIMESTAMP
+                     WHERE id = :id',
+                    [
+                        'id'          => $existingFollId,
+                        'app_id'      => $applicationId,
+                        'f_type'      => $followupType,
+                        'discussion'  => $discussion,
+                        'status_id'   => $statusId,
+                        'outcome'     => $outcome,
+                        'next_date'   => $nextFollowupDate,
+                        'state_id'    => $stateId,
+                        'district_id' => $districtId,
+                        'u_id'        => $userId,
+                    ]
+                );
+            } else {
+                $this->db->run(
+                    'INSERT INTO application_followups (
+                        application_id, beneficiary_id, scheme_id, followup_date, followup_type,
+                        discussion, status_id, outcome, next_followup_date, responsible_user_id,
+                        state_id, district_id, created_by, created_at, updated_at
+                     ) VALUES (
+                        :app_id, :b_id, :s_id, :f_date, :f_type,
+                        :discussion, :status_id, :outcome, :next_date, :u_id,
+                        :state_id, :district_id, :created_by, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP
+                     )',
+                    [
+                        'app_id'      => $applicationId,
+                        'b_id'        => $beneficiaryId,
+                        's_id'        => $schemeId,
+                        'f_date'      => $followupDate,
+                        'f_type'      => $followupType,
+                        'discussion'  => $discussion,
+                        'status_id'   => $statusId,
+                        'outcome'     => $outcome,
+                        'next_date'   => $nextFollowupDate,
+                        'u_id'        => $userId,
+                        'state_id'    => $stateId,
+                        'district_id' => $districtId,
+                        'created_by'  => $userId,
+                    ]
+                );
+            }
+
+            // If an application exists in beneficiary_scheme_applications, keep it in sync
+            if ($applicationId > 0) {
+                $appUpdate = [
+                    'next_followup_date' => $nextFollowupDate,
+                    'status_id'          => $statusId,
+                    'updated_at'         => date('Y-m-d H:i:s'),
+                ];
+                if ($submissionDate) {
+                    $appUpdate['submission_date'] = $submissionDate;
+                }
+                if ($applicationNumber) {
+                    $appUpdate['application_number'] = $applicationNumber;
+                }
+                if ($status === 'Complete') {
+                    $appUpdate['benefit_received'] = 1;
+                    $appUpdate['benefit_date']     = $benefitReceivedDate;
+                }
+                $this->db->update('beneficiary_scheme_applications', $appUpdate, ['id' => $applicationId]);
+
+                $this->db->insert('application_status_history', [
+                    'application_id' => $applicationId,
+                    'from_status_id' => null,
+                    'to_status_id'   => $statusId,
+                    'remarks'        => 'Updated via mobile follow-up: ' . $discussion,
+                    'changed_by'     => $userId,
+                ]);
+            }
+
+            try {
+                Audit::log('Followup', 'Modified', [
+                    'entity_type'  => 'BeneficiarySchemeFollowup',
+                    'entity_id'    => (int) $record['id'],
+                    'entity_label' => sprintf('%s - %s', $beneficiary['beneficiary_code'], $record['scheme_name']),
+                    'description'  => sprintf(
+                        'Follow-up updated by user #%d: Status=%s, Reason=%s',
+                        $userId,
+                        $status,
+                        $pendingReason ?: 'None'
+                    ),
+                ]);
+            } catch (\Throwable $e) {
+                // Non-critical audit logging must never abort transaction
+            }
+
+            return [
+                'id'                     => (int) $record['id'],
+                'followup_id'            => (int) $record['id'],
+                'beneficiary_id'         => (int) $record['beneficiary_id'],
+                'beneficiary_code'       => $record['beneficiary_code'],
+                'beneficiary_name'       => $record['beneficiary_name'],
+                'scheme_id'              => (int) $record['scheme_id'],
+                'scheme_code'            => $record['scheme_code'],
+                'scheme_name'            => $record['scheme_name'],
+                'application_id'         => $record['application_id'] ? (int) $record['application_id'] : null,
+                'status'                 => $record['status'],
+                'pending_reason'         => $record['pending_reason'],
+                'document_issue'         => $record['document_type_id'] ? [
+                    'document_type_id' => (int) $record['document_type_id'],
+                    'document_name'    => $record['document_name'],
+                    'document_code'    => $record['document_code'],
+                    'issue_type'       => $record['document_issue_type'],
+                    'description'      => $record['document_issue_description'],
+                    'recorded_date'    => $record['document_issue_date'],
+                ] : null,
+                'application_number'     => $record['application_number'],
+                'submission_date'        => $record['submission_date'],
+                'benefit_received_date'  => $record['benefit_received_date'],
+                'next_followup_date'     => $record['next_followup_date'],
+                'notes'                  => $record['notes'],
+                'field_user_id'          => (int) $record['field_user_id'],
+                'last_updated_by'        => $record['updated_by_name'],
+                'updated_at'             => $record['updated_at'],
+            ];
+        });
     }
 
     /**
@@ -879,12 +1198,23 @@ class MobileFollowupService
     }
 
     /**
-     * Validate date string format (YYYY-MM-DD).
+     * Validate date string format (YYYY-MM-DD), gracefully handling ISO 8601 strings and datetimes.
      */
     private function validateDate(mixed $dateStr, string $fieldLabel, bool $allowFuture = true): string
     {
-        if (!is_string($dateStr) || !preg_match('/^\d{4}-\d{2}-\d{2}$/', $dateStr)) {
-            throw new \InvalidArgumentException("{$fieldLabel} must be a valid date in YYYY-MM-DD format.");
+        if (empty($dateStr)) {
+            throw new \InvalidArgumentException("{$fieldLabel} cannot be empty.");
+        }
+        $dateStr = trim((string)$dateStr);
+        if (preg_match('/^(\d{4}-\d{2}-\d{2})/', $dateStr, $matches)) {
+            $dateStr = $matches[1];
+        } else {
+            $ts = strtotime($dateStr);
+            if ($ts !== false) {
+                $dateStr = date('Y-m-d', $ts);
+            } else {
+                throw new \InvalidArgumentException("{$fieldLabel} must be a valid date in YYYY-MM-DD format.");
+            }
         }
 
         $y = (int) substr($dateStr, 0, 4);

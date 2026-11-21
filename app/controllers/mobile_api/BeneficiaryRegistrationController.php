@@ -316,6 +316,14 @@ class BeneficiaryRegistrationController extends Controller
             }
         }
 
+        $answers = (isset($data['answers']) && is_array($data['answers'])) ? $data['answers'] : [];
+        $hasAadhaar = (
+            $aadhaarDigits !== '' ||
+            !empty($data['has_aadhaar']) ||
+            (!empty($answers['has_aadhaar']) && ((int) $answers['has_aadhaar'] === 1 || strcasecmp((string) $answers['has_aadhaar'], 'yes') === 0)) ||
+            (($answers['doc_aadhaar'] ?? '') === 'Yes')
+        ) ? 1 : 0;
+
         $beneficiaryData = [
             'registration_date' => $registrationDate,
             'name' => trim((string) $data['name']),
@@ -331,7 +339,7 @@ class BeneficiaryRegistrationController extends Controller
             'alt_mobile' => $altMobile,
             'aadhaar_last4' => $aadhaarLast4,
             'aadhaar_hash' => $aadhaarHash,
-            'has_aadhaar' => $aadhaarDigits !== '' ? 1 : 0,
+            'has_aadhaar' => $hasAadhaar,
             'state_id' => $stateId,
             'district_id' => $districtId,
             'block_id' => !empty($data['block_id'])
@@ -361,6 +369,7 @@ class BeneficiaryRegistrationController extends Controller
             'field_user_id' => $userId,
             'remarks' => $data['remarks'] ?? null,
         ];
+        $beneficiaryData['has_aadhaar'] = $hasAadhaar;
 
         try {
             $beneficiaryId = null;
@@ -368,7 +377,7 @@ class BeneficiaryRegistrationController extends Controller
             for ($attempt = 1; $attempt <= self::MAX_CODE_RETRIES; $attempt++) {
                 try {
                     $beneficiaryId = $this->db->transaction(
-                        function () use (&$beneficiaryData, $data, $userId, $stateId) {
+                        function () use (&$beneficiaryData, $data, $answers, $userId, $stateId) {
                             // Generate the code inside the transaction,
                             // right before the insert, so it uses the latest DB state.
                             $beneficiaryData['beneficiary_code'] =
@@ -389,14 +398,78 @@ class BeneficiaryRegistrationController extends Controller
                                 'purpose' => 'Beneficiary registration',
                             ]);
 
-                            if (
-                                isset($data['answers']) &&
-                                is_array($data['answers']) &&
-                                $data['answers'] !== []
-                            ) {
+                            $annualIncome = (isset($answers['annual_income']) && $answers['annual_income'] !== '')
+                                ? (float) $answers['annual_income']
+                                : ((isset($data['annual_income']) && $data['annual_income'] !== '') ? (float) $data['annual_income'] : null);
+
+                            $bplStatus = $answers['bpl_status'] ?? ($data['bpl_status'] ?? null);
+                            if ($bplStatus === null || $bplStatus === '') {
+                                if (($answers['doc_ration_aay'] ?? '') === 'Yes' || ($answers['doc_ration_phh'] ?? '') === 'Yes') {
+                                    $bplStatus = 'Yes';
+                                } else {
+                                    $bplStatus = 'Unknown';
+                                }
+                            } elseif (is_bool($bplStatus) || is_numeric($bplStatus)) {
+                                $bplStatus = (!empty($bplStatus) && $bplStatus !== '0') ? 'Yes' : 'No';
+                            } elseif (strcasecmp((string) $bplStatus, 'yes') === 0) {
+                                $bplStatus = 'Yes';
+                            } elseif (strcasecmp((string) $bplStatus, 'no') === 0) {
+                                $bplStatus = 'No';
+                            } elseif (!in_array($bplStatus, ['Yes', 'No', 'Unknown'], true)) {
+                                $bplStatus = 'Unknown';
+                            }
+
+                            $rationCardType = $answers['ration_card_type'] ?? ($data['ration_card_type'] ?? null);
+                            if (($rationCardType === null || $rationCardType === '') && $bplStatus === 'Yes') {
+                                if (($answers['doc_ration_aay'] ?? '') === 'Yes') {
+                                    $rationCardType = 'AAY';
+                                } elseif (($answers['doc_ration_phh'] ?? '') === 'Yes') {
+                                    $rationCardType = 'PHH';
+                                }
+                            }
+                            if ($rationCardType === '') {
+                                $rationCardType = null;
+                            }
+
+                            $landHolding = (isset($answers['land_holding']) && $answers['land_holding'] !== '')
+                                ? (float) $answers['land_holding']
+                                : ((isset($data['land_holding']) && $data['land_holding'] !== '') ? (float) $data['land_holding'] : null);
+                            if ($landHolding === null) {
+                                $landHolding = (isset($answers['land_holding_acres']) && $answers['land_holding_acres'] !== '')
+                                    ? (float) $answers['land_holding_acres']
+                                    : ((isset($data['land_holding_acres']) && $data['land_holding_acres'] !== '') ? (float) $data['land_holding_acres'] : null);
+                            }
+
+                            $familySize = (isset($answers['family_size']) && $answers['family_size'] !== '')
+                                ? (int) $answers['family_size']
+                                : ((isset($data['family_size']) && $data['family_size'] !== '') ? (int) $data['family_size'] : null);
+
+                            $this->db->execute(
+                                'INSERT INTO beneficiary_households (
+                                    beneficiary_id, annual_income, bpl_status, ration_card_type, land_holding_acres, family_size, created_at, updated_at
+                                ) VALUES (
+                                    :beneficiary_id, :annual_income, :bpl_status, :ration_card_type, :land_holding_acres, :family_size, NOW(), NOW()
+                                ) ON DUPLICATE KEY UPDATE
+                                    annual_income = VALUES(annual_income),
+                                    bpl_status = VALUES(bpl_status),
+                                    ration_card_type = VALUES(ration_card_type),
+                                    land_holding_acres = VALUES(land_holding_acres),
+                                    family_size = VALUES(family_size),
+                                    updated_at = NOW()',
+                                [
+                                    'beneficiary_id'     => $id,
+                                    'annual_income'      => $annualIncome,
+                                    'bpl_status'         => $bplStatus,
+                                    'ration_card_type'   => $rationCardType,
+                                    'land_holding_acres' => $landHolding,
+                                    'family_size'        => $familySize,
+                                ]
+                            );
+
+                            if ($answers !== []) {
                                 $this->beneficiaries->saveAssessment(
                                     $id,
-                                    $data['answers'],
+                                    $answers,
                                     $userId,
                                     !empty($data['complete'])
                                 );

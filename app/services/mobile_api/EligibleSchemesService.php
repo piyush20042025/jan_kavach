@@ -13,6 +13,37 @@ class EligibleSchemesService
     private EligibilityEngine $engine;
     private Beneficiary $beneficiaries;
 
+    /**
+     * Map of document_types.code to beneficiary_profile_attributes.attribute_key(s).
+     *
+     * A document code can map to:
+     * - A single attribute key string (e.g. 'doc_aadhaar')
+     * - An array of attribute keys (e.g. ['doc_ration_aay', 'doc_ration_phh']),
+     *   where having ANY of them marked Yes/true satisfies availability.
+     */
+    private const DOCUMENT_ATTRIBUTE_MAP = [
+        // Confirmed mappings
+        'AADHAAR'         => ['doc_aadhaar', 'has_aadhaar'],
+        'BIRTH_CERT'      => 'doc_birth_certificate',
+        'PAN'             => 'doc_pan',
+        'VOTER_ID'        => 'doc_voter_id',
+        'CASTE_CERT'      => 'has_caste_certificate',
+        'INCOME_CERT'     => 'has_income_certificate',
+
+        // Ration card special handling: available if either AAY or PHH is Yes
+        'RATION_CARD'     => ['doc_ration_aay', 'doc_ration_phh'],
+
+        // Established from registration assessment questionnaire and prompt
+        'DEATH_CERT'      => 'doc_death_certificate',
+        'BANK_DETAILS'    => 'has_bank_account',
+        'BANK_PASSBOOK'   => 'has_bank_account',
+        'DISABILITY_CERT' => ['has_disability_certificate', 'doc_disability_card'],
+        'UDID'            => ['has_disability_certificate', 'doc_disability_card'],
+        'ESHRAM'          => 'has_eshram',
+        'JOB_CARD'        => 'has_job_card',
+        'ABHA'            => 'has_abha',
+    ];
+
     public function __construct()
     {
         $this->db = Database::getInstance();
@@ -97,7 +128,20 @@ class EligibleSchemesService
         // Fetch matching schemes ordered strictly by priority (Priority 1 first, Priority 2 second, Priority NULL last).
         $statusFilter = (string) ($payload['status'] ?? ($_GET['status'] ?? 'Eligible'));
         $rows = $this->fetchEligibleSchemeMatches($beneficiaryId, $statusFilter);
-        $eligibleSchemes = array_map([$this, 'formatSchemeMatch'], $rows);
+
+        // Batch-fetch and partition required documents into available & missing lists
+        $schemeIds = array_map(static fn(array $r): int => (int) $r['scheme_id'], $rows);
+        $schemeDocumentsMap = $this->fetchSchemeDocumentsMap($schemeIds, $beneficiaryId);
+
+        $eligibleSchemes = [];
+        foreach ($rows as $row) {
+            $schemeId = (int) $row['scheme_id'];
+            $documents = $schemeDocumentsMap[$schemeId] ?? [
+                'available_documents' => [],
+                'missing_documents'   => [],
+            ];
+            $eligibleSchemes[] = $this->formatSchemeMatch($row, $documents);
+        }
 
         return [
             'beneficiary' => [
@@ -321,7 +365,7 @@ class EligibleSchemesService
     /**
      * Format a single scheme match row for the mobile JSON response.
      */
-    private function formatSchemeMatch(array $row): array
+    private function formatSchemeMatch(array $row, ?array $documents = null): array
     {
         return [
             'match_id' => (int) $row['match_id'],
@@ -362,6 +406,10 @@ class EligibleSchemesService
             'unknown_reasons' => $this->decodeJsonList($row['unknown_reasons'] ?? null),
             'missing_documents' => $this->decodeJsonList($row['missing_documents'] ?? null),
             'missing_doc_count' => (int) ($row['missing_doc_count'] ?? 0),
+            'documents' => $documents ?? [
+                'available_documents' => [],
+                'missing_documents'   => [],
+            ],
             'benefit' => [
                 'type' => $row['benefit_type'],
                 'description' => $row['benefit_description'],
@@ -381,6 +429,137 @@ class EligibleSchemesService
             ],
             'matched_at' => $row['matched_at'],
         ];
+    }
+
+    /**
+     * Efficiently fetch required documents for all returned schemes and partition them
+     * into available_documents and missing_documents based on beneficiary profile attributes.
+     *
+     * @param int[] $schemeIds
+     * @return array<int, array{available_documents: array, missing_documents: array}>
+     */
+    private function fetchSchemeDocumentsMap(array $schemeIds, int $beneficiaryId): array
+    {
+        if (empty($schemeIds)) {
+            return [];
+        }
+
+        // Fetch beneficiary profile attributes in a single query
+        $attrRows = $this->db->select(
+            'SELECT attribute_key, value_text, value_bool
+               FROM beneficiary_profile_attributes
+              WHERE beneficiary_id = :beneficiary_id',
+            ['beneficiary_id' => $beneficiaryId]
+        );
+
+        $beneficiaryAttributes = [];
+        foreach ($attrRows as $row) {
+            $beneficiaryAttributes[$row['attribute_key']] = $row;
+        }
+
+        // Fetch required documents for all eligible schemes in a single query with named bindings
+        $bindings = [];
+        $placeholders = [];
+        foreach (array_values($schemeIds) as $idx => $sid) {
+            $param = 'sid_' . $idx;
+            $placeholders[] = ':' . $param;
+            $bindings[$param] = (int) $sid;
+        }
+        $placeholderStr = implode(',', $placeholders);
+
+        $schemeDocRows = $this->db->select(
+            "SELECT
+                sd.scheme_id,
+                sd.document_type_id,
+                sd.is_mandatory,
+                sd.sort_order,
+                dt.code,
+                dt.name AS document_name
+             FROM scheme_documents sd
+             INNER JOIN document_types dt ON dt.id = sd.document_type_id
+             WHERE sd.scheme_id IN ({$placeholderStr})
+               AND dt.is_active = 1
+             ORDER BY sd.scheme_id ASC, sd.is_mandatory DESC, sd.sort_order ASC, dt.name ASC",
+            $bindings
+        );
+
+        $docsByScheme = [];
+        foreach ($schemeDocRows as $docRow) {
+            $sid = (int) $docRow['scheme_id'];
+            $docsByScheme[$sid][] = $docRow;
+        }
+
+        $schemeDocumentsMap = [];
+        foreach ($schemeIds as $schemeId) {
+            $docsForScheme = $docsByScheme[$schemeId] ?? [];
+            $available = [];
+            $missing = [];
+
+            foreach ($docsForScheme as $doc) {
+                $code = strtoupper(trim((string) $doc['code']));
+                $isAvailable = $this->isDocumentAvailable($code, $beneficiaryAttributes);
+
+                $docItem = [
+                    'document_type_id' => (int) $doc['document_type_id'],
+                    'code'             => $code,
+                    'document_name'    => $doc['document_name'],
+                    'is_mandatory'     => (bool) ((int) $doc['is_mandatory'] === 1),
+                    'is_available'     => $isAvailable,
+                ];
+
+                if ($isAvailable) {
+                    $available[] = $docItem;
+                } else {
+                    $missing[] = $docItem;
+                }
+            }
+
+            $schemeDocumentsMap[$schemeId] = [
+                'available_documents' => $available,
+                'missing_documents'   => $missing,
+            ];
+        }
+
+        return $schemeDocumentsMap;
+    }
+
+    /**
+     * Determine whether a document is available based on beneficiary profile attributes.
+     */
+    private function isDocumentAvailable(string $code, array $beneficiaryAttributes): bool
+    {
+        $code = strtoupper(trim($code));
+
+        if (!isset(self::DOCUMENT_ATTRIBUTE_MAP[$code])) {
+            return false;
+        }
+
+        $mappedKeys = (array) self::DOCUMENT_ATTRIBUTE_MAP[$code];
+
+        foreach ($mappedKeys as $attrKey) {
+            if (!isset($beneficiaryAttributes[$attrKey])) {
+                continue;
+            }
+
+            $attr = $beneficiaryAttributes[$attrKey];
+
+            // Check boolean column
+            if (isset($attr['value_bool']) && $attr['value_bool'] !== null) {
+                if ((int) $attr['value_bool'] === 1) {
+                    return true;
+                }
+            }
+
+            // Check text column
+            if (isset($attr['value_text']) && $attr['value_text'] !== null) {
+                $val = strtoupper(trim((string) $attr['value_text']));
+                if (in_array($val, ['YES', '1', 'TRUE', 'Y'], true)) {
+                    return true;
+                }
+            }
+        }
+
+        return false;
     }
 
     private function decodeJsonList(?string $json): array

@@ -10,6 +10,7 @@ use JanKavach\Core\Response;
 use JanKavach\Core\Scope;
 use JanKavach\Core\Validator;
 use JanKavach\Libraries\Exporter;
+use JanKavach\Models\Dashboard;
 use JanKavach\Models\Geography;
 use JanKavach\Models\User;
 
@@ -64,8 +65,7 @@ class UserController extends Controller
             'user'        => $user,
             'usage'       => $this->users->usageCount((int)$id),
             'activity'    => Auth::can('audit.view') ? $this->users->activity((int)$id, 40) : [],
-            'performance' => $this->db->selectOne(
-                'SELECT * FROM vw_field_user_performance WHERE user_id = :id', ['id' => (int)$id]),
+            'performance' => $this->userPerformance($user),
         ]);
     }
 
@@ -422,5 +422,90 @@ class UserController extends Controller
     private function roleName(int $roleId): string
     {
         return (string)$this->db->scalar('SELECT name FROM roles WHERE id = :id', ['id' => $roleId]);
+    }
+
+    /**
+     * Resolve performance metrics for the user profile view.
+     * When Super Admin views a State Admin or District Admin profile,
+     * aggregate performance across that admin's assigned geographic scope.
+     */
+    private function userPerformance(array $user): ?array
+    {
+        $userId = (int)$user['id'];
+
+        // Only aggregate by geographic scope when Super Admin views an Admin profile
+        if (Auth::isSuperAdmin()) {
+            $roleCode  = (string)($user['role_code'] ?? '');
+            $dataScope = (string)($user['data_scope'] ?? '');
+            $stateId   = (int)($user['state_id'] ?? 0);
+            $distId    = (int)($user['district_id'] ?? 0);
+
+            $isStateAdmin = ($roleCode === 'STATE_ADMIN' || $dataScope === 'state');
+            $isDistAdmin  = ($roleCode === 'DISTRICT_USER' || $dataScope === 'district');
+
+            if ($isStateAdmin && $stateId > 0) {
+                return $this->aggregateAdminPerformance($user, ['state_id' => $stateId]);
+            }
+
+            if ($isDistAdmin && $distId > 0) {
+                $filters = ['district_id' => $distId];
+                if ($stateId > 0) {
+                    $filters['state_id'] = $stateId;
+                }
+                return $this->aggregateAdminPerformance($user, $filters);
+            }
+        }
+
+        // Default: Field User performance calculation unchanged
+        return $this->db->selectOne(
+            'SELECT * FROM vw_field_user_performance WHERE user_id = :id',
+            ['id' => $userId]
+        );
+    }
+
+    /**
+     * Aggregate performance metrics for a State Admin or District Admin
+     * based on their assigned geographic scope, matching dashboard KPIs.
+     */
+    private function aggregateAdminPerformance(array $user, array $filters): array
+    {
+        $dashboard = new Dashboard();
+        $kpis = $dashboard->kpis($filters);
+
+        // Field visits count scoped to the admin's assigned district or state
+        if (!empty($filters['district_id'])) {
+            $visits = (int)$this->db->scalar(
+                'SELECT COUNT(*) FROM field_visits WHERE district_id = :d',
+                ['d' => (int)$filters['district_id']]
+            );
+        } else {
+            $visits = (int)$this->db->scalar(
+                'SELECT COUNT(*) FROM field_visits WHERE state_id = :s',
+                ['s' => (int)$filters['state_id']]
+            );
+        }
+
+        return [
+            'user_id'                  => (int)$user['id'],
+            'user_code'                => $user['user_code'] ?? '',
+            'full_name'                => $user['full_name'] ?? '',
+            'username'                 => $user['username'] ?? '',
+            'role_name'                => $user['role_name'] ?? '',
+            'state_id'                 => $user['state_id'] ?? null,
+            'state_name'               => $user['state_name'] ?? null,
+            'district_id'              => $user['district_id'] ?? null,
+            'district_name'            => $user['district_name'] ?? null,
+            'is_active'                => $user['is_active'] ?? 1,
+            'last_login_at'            => $user['last_login_at'] ?? null,
+            'beneficiaries_registered' => (int)($kpis['total_beneficiaries'] ?? 0),
+            'assessments_completed'    => (int)($kpis['beneficiaries_assessed'] ?? 0),
+            'schemes_identified'       => (int)($kpis['eligible_beneficiaries'] ?? 0),
+            'applications_initiated'   => (int)($kpis['applications_initiated'] ?? 0),
+            'applications_submitted'   => (int)($kpis['applications_submitted'] ?? 0),
+            'applications_approved'    => (int)($kpis['applications_approved'] ?? 0),
+            'benefits_received'        => (int)($kpis['benefits_received_count'] ?? 0),
+            'followups_done'           => (int)($kpis['followups_pending'] ?? 0),
+            'field_visits'             => $visits,
+        ];
     }
 }

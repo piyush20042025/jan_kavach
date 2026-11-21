@@ -152,6 +152,12 @@ $router->group(
 
                 $router->post('/followup/record', [MobileFollowupController::class, 'record']);
                 $router->post('/followups/record', [MobileFollowupController::class, 'record']);
+                $router->post('/followup', [MobileFollowupController::class, 'record']);
+                $router->post('/followups', [MobileFollowupController::class, 'record']);
+                $router->post('/followup/save', [MobileFollowupController::class, 'record']);
+                $router->post('/followups/save', [MobileFollowupController::class, 'record']);
+                $router->post('/beneficiaries/{id}/followup', [MobileFollowupController::class, 'record']);
+                $router->post('/beneficiaries/{id}/followups', [MobileFollowupController::class, 'record']);
 
                 $router->get('/followup/document-types', [MobileFollowupController::class, 'documentTypes']);
                 $router->get('/followups/document-types', [MobileFollowupController::class, 'documentTypes']);

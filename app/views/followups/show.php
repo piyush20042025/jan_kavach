@@ -115,6 +115,22 @@ require VIEW_PATH . '/partials/page-head.php'; ?>
                        class="btn btn-sm btn-outline-primary w-100 mt-2">Open application</a>
                 </div>
             </div>
+        <?php elseif (!empty($followup['scheme_name'])): ?>
+            <div class="jk-card">
+                <div class="jk-card__head"><h3 class="jk-card__title"><i class="bi bi-award"></i>Scheme</h3></div>
+                <div class="jk-card__body">
+                    <?php if (!empty($followup['application_code'])): ?>
+                        <div class="fw-semibold d-block mb-1">
+                            <?= e($followup['application_code']) ?>
+                        </div>
+                    <?php endif; ?>
+                    <div class="text-muted small mb-2"><?= e($followup['scheme_name']) ?></div>
+                    <?php if (!empty($followup['scheme_id'])): ?>
+                        <a href="<?= e(url('/schemes/' . (int)$followup['scheme_id'])) ?>"
+                           class="btn btn-sm btn-outline-primary w-100 mt-2">View Scheme</a>
+                    <?php endif; ?>
+                </div>
+            </div>
         <?php endif; ?>
 
         <?php if (can('followup.create')): ?>

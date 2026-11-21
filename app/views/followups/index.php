@@ -35,10 +35,10 @@ require VIEW_PATH . '/partials/page-head.php'; ?>
 <div class="jk-kpi-grid">
     <?php
     $tiles = [
-        ['value' => num($due['overdue']),  'label' => 'Overdue',          'icon' => 'bi-calendar-x',     'color' => '#dc3545', 'soft' => '#fdecec', 'url' => '/applications?followup_due=overdue'],
-        ['value' => num($due['today']),    'label' => 'Due Today',        'icon' => 'bi-calendar-event', 'color' => '#f59e0b', 'soft' => '#fdf3e0', 'url' => '/applications?followup_due=today'],
-        ['value' => num($due['upcoming']), 'label' => 'Next 7 Days',      'icon' => 'bi-calendar-week',  'color' => '#0f4c81', 'soft' => '#e8f0f8', 'url' => '/applications?followup_due=upcoming'],
-        ['value' => num($due['total']),    'label' => 'Open Follow-ups',  'icon' => 'bi-list-task',      'color' => '#6c757d', 'soft' => '#eef0f2'],
+        ['value' => num($due['overdue']),  'label' => 'Overdue',          'icon' => 'bi-calendar-x',     'color' => '#dc3545', 'soft' => '#fdecec', 'url' => '/followups?due=overdue'],
+        ['value' => num($due['today']),    'label' => 'Due Today',        'icon' => 'bi-calendar-event', 'color' => '#f59e0b', 'soft' => '#fdf3e0', 'url' => '/followups?due=today'],
+        ['value' => num($due['upcoming']), 'label' => 'Next 7 Days',      'icon' => 'bi-calendar-week',  'color' => '#0f4c81', 'soft' => '#e8f0f8', 'url' => '/followups?due=upcoming'],
+        ['value' => num($due['total']),    'label' => 'Open Follow-ups',  'icon' => 'bi-list-task',      'color' => '#6c757d', 'soft' => '#eef0f2', 'url' => '/followups?outcome=Pending'],
     ];
     foreach ($tiles as $tile) {
         extract(['kpiValue' => $tile['value'], 'kpiLabel' => $tile['label'], 'kpiIcon' => $tile['icon'],

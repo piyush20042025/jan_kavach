@@ -113,7 +113,15 @@ class ReportController extends Controller
     public function index(): void
     {
         $grouped = [];
+        // Hide these report categories from the Reports page for every admin role.
+        // Report definitions, routes, controllers and underlying functionality remain intact.
+        $hiddenGroups = ['Applications', 'Follow-ups', 'Performance'];
+
         foreach (self::REPORTS as $key => $report) {
+            if (in_array($report['group'], $hiddenGroups, true)) {
+                continue;
+            }
+
             $grouped[$report['group']][$key] = $report;
         }
 

@@ -3,6 +3,7 @@
 namespace JanKavach\Controllers\mobile_api;
 
 use JanKavach\Core\Controller;
+use JanKavach\Core\Logger;
 use JanKavach\Core\Response;
 use JanKavach\Middleware\mobile_api\AuthMiddleware;
 use JanKavach\Services\mobile_api\MobileFollowupService;
@@ -135,19 +136,72 @@ class MobileFollowupController extends Controller
         }
 
         $payload = $this->request->all();
+        if (empty($payload)) {
+            $raw = file_get_contents('php://input');
+            if (!empty($raw)) {
+                $decoded = json_decode($raw, true);
+                if (is_array($decoded)) {
+                    $payload = $decoded;
+                }
+            }
+        }
+
         if (!is_array($payload)) {
             $this->jsonError('Invalid request payload.', null, 400);
             return;
         }
 
+        // Unwrap nested container if present
+        if (isset($payload['data']) && is_array($payload['data'])) {
+            $payload = array_merge($payload, $payload['data']);
+        } elseif (isset($payload['followup']) && is_array($payload['followup'])) {
+            $payload = array_merge($payload, $payload['followup']);
+        }
+
+        // Populate beneficiary_id from route param if not present in body
+        $routeBeneficiaryId = $this->request->routeParam('id') ?? $this->request->routeParam('beneficiary_id');
+        if (!empty($routeBeneficiaryId) && empty($payload['beneficiary_id']) && empty($payload['beneficiaryId'])) {
+            $payload['beneficiary_id'] = (int)$routeBeneficiaryId;
+        }
+
+        Logger::info('Mobile follow-up submission received', [
+            'user_id'        => $userId,
+            'beneficiary_id' => $payload['beneficiary_id'] ?? $payload['beneficiaryId'] ?? null,
+            'scheme_id'      => $payload['scheme_id'] ?? $payload['schemeId'] ?? null,
+            'status'         => $payload['status'] ?? null,
+            'payload'        => $payload,
+        ]);
+
         try {
             $result = $this->service->recordFollowup($userId, $payload);
-            $this->jsonSuccess($result, 'Follow-up record updated successfully.', 200);
+            Logger::info('Mobile follow-up saved successfully', [
+                'user_id'     => $userId,
+                'followup_id' => $result['id'] ?? null,
+                'status'      => $result['status'] ?? null,
+            ]);
+            $this->jsonSuccess($result, 'Follow-up recorded successfully.', 200);
         } catch (\InvalidArgumentException $e) {
+            Logger::warning('Mobile follow-up validation failure', [
+                'user_id' => $userId,
+                'error'   => $e->getMessage(),
+                'payload' => $payload,
+            ]);
             $this->jsonError($e->getMessage(), null, 422);
         } catch (\RuntimeException $e) {
+            Logger::warning('Mobile follow-up runtime failure', [
+                'user_id' => $userId,
+                'error'   => $e->getMessage(),
+                'payload' => $payload,
+            ]);
             $this->jsonError($e->getMessage(), null, 404);
         } catch (\Throwable $e) {
+            Logger::error('Mobile follow-up unexpected error', [
+                'user_id' => $userId,
+                'error'   => $e->getMessage(),
+                'file'    => $e->getFile(),
+                'line'    => $e->getLine(),
+                'payload' => $payload,
+            ]);
             $this->jsonError('Failed to save follow-up: ' . $e->getMessage(), null, 500);
         }
     }
