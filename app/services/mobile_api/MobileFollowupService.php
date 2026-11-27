@@ -112,12 +112,21 @@ class MobileFollowupService
             ['user_id' => $userId, 'user_id2' => $userId]
         ) ?: [];
 
+        $totalAmountDistributed = (float) $this->db->scalar(
+            "SELECT COALESCE(SUM(received_amount), 0)
+               FROM mobile_scheme_followups
+              WHERE field_user_id = :user_id
+                AND status = 'Complete'",
+            ['user_id' => $userId]
+        );
+
         return [
             'summary_cards' => [
-                'total_users_registered' => $totalRegistered,
-                'total_applied'          => $totalApplied,
-                'pending'                => $totalPending,
-                'complete'               => $totalComplete,
+                'total_users_registered'   => $totalRegistered,
+                'total_applied'            => $totalApplied,
+                'pending'                  => $totalPending,
+                'complete'                 => $totalComplete,
+                'total_amount_distributed' => round($totalAmountDistributed, 2),
             ],
             'pending_breakdown' => [
                 'not_applied_yet'      => (int) $reasonCounts['Not applied yet'],
@@ -179,12 +188,6 @@ class MobileFollowupService
         if (!empty($filters['scheme_id'])) {
             $where[] = 's.id = :filter_scheme_id';
             $bindings['filter_scheme_id'] = (int) $filters['scheme_id'];
-        }
-
-        // Beneficiary filter
-        if (!empty($filters['beneficiary_id'])) {
-            $where[] = 'b.id = :filter_beneficiary_id';
-            $bindings['filter_beneficiary_id'] = (int) $filters['beneficiary_id'];
         }
 
         // Status filter: Pending, Applied, Complete
@@ -279,6 +282,7 @@ class MobileFollowupService
                     msf.application_number,
                     msf.submission_date,
                     msf.benefit_received_date,
+                    msf.received_amount,
                     msf.next_followup_date,
                     msf.notes,
                     u.full_name AS updated_by_name,
@@ -333,6 +337,7 @@ class MobileFollowupService
                 'application_number'     => $r['application_number'],
                 'submission_date'        => $r['submission_date'],
                 'benefit_received_date'  => $r['benefit_received_date'],
+                'received_amount'        => (float) ($r['received_amount'] ?? 0.00),
                 'next_followup_date'     => $r['next_followup_date'],
                 'notes'                  => $r['notes'],
                 'last_updated_by'        => $r['updated_by_name'],
@@ -451,6 +456,7 @@ class MobileFollowupService
                 msf.application_number,
                 msf.submission_date,
                 msf.benefit_received_date,
+                msf.received_amount,
                 msf.next_followup_date,
                 msf.notes,
                 msf.updated_at AS last_updated_at,
@@ -549,6 +555,7 @@ class MobileFollowupService
                     'application_number'    => $row['application_number'],
                     'submission_date'       => $row['submission_date'],
                     'benefit_received_date' => $row['benefit_received_date'],
+                    'received_amount'       => (float) ($row['received_amount'] ?? 0.00),
                     'next_followup_date'    => $row['next_followup_date'],
                     'notes'                 => $row['notes'],
                     'last_updated_by'       => $row['updated_by_name'],
@@ -693,6 +700,28 @@ class MobileFollowupService
                 $notes = trim((string)$data[$k]);
                 break;
             }
+        }
+
+        // Read and validate received_amount
+        $rawAmount = null;
+        foreach (['received_amount', 'receivedAmount', 'amount'] as $k) {
+            if (array_key_exists($k, $data)) {
+                $rawAmount = $data[$k];
+                break;
+            }
+        }
+
+        if ($rawAmount === null || $rawAmount === '') {
+            $receivedAmount = 0.00;
+        } else {
+            if (!is_numeric($rawAmount)) {
+                throw new \InvalidArgumentException('received_amount must be a valid numeric amount.');
+            }
+            $numAmount = (float) $rawAmount;
+            if ($numAmount < 0) {
+                throw new \InvalidArgumentException('received_amount cannot be negative.');
+            }
+            $receivedAmount = round($numAmount, 2);
         }
 
         // Apply scenario-specific validation and field assignment
@@ -854,7 +883,7 @@ class MobileFollowupService
             $userId, $data, $beneficiaryId, $schemeId, $beneficiary,
             $status, $pendingReason, $documentTypeId, $documentIssueType,
             $documentIssueDescription, $documentIssueDate, $applicationNumber,
-            $submissionDate, $benefitReceivedDate, $nextFollowupDate, $notes
+            $submissionDate, $benefitReceivedDate, $receivedAmount, $nextFollowupDate, $notes
         ) {
             // Check if there is an existing application in beneficiary_scheme_applications
             $existingAppId = (int) $this->db->scalar(
@@ -869,12 +898,12 @@ class MobileFollowupService
             $upsertSql = "INSERT INTO mobile_scheme_followups (
                             beneficiary_id, scheme_id, application_id, status, pending_reason,
                             document_type_id, document_issue_type, document_issue_description, document_issue_date,
-                            application_number, submission_date, benefit_received_date, next_followup_date,
+                            application_number, submission_date, benefit_received_date, received_amount, next_followup_date,
                             notes, field_user_id
                           ) VALUES (
                             :b_id, :s_id, :app_id, :status, :pending_reason,
                             :doc_id, :doc_type, :doc_desc, :doc_date,
-                            :app_num, :sub_date, :ben_date, :next_date,
+                            :app_num, :sub_date, :ben_date, :rec_amount, :next_date,
                             :notes, :user_id
                           ) ON DUPLICATE KEY UPDATE
                             application_id = COALESCE(VALUES(application_id), application_id),
@@ -887,6 +916,7 @@ class MobileFollowupService
                             application_number = COALESCE(VALUES(application_number), application_number),
                             submission_date = COALESCE(VALUES(submission_date), submission_date),
                             benefit_received_date = VALUES(benefit_received_date),
+                            received_amount = VALUES(received_amount),
                             next_followup_date = VALUES(next_followup_date),
                             notes = VALUES(notes),
                             field_user_id = VALUES(field_user_id),
@@ -905,6 +935,7 @@ class MobileFollowupService
                 'app_num'        => $applicationNumber,
                 'sub_date'       => $submissionDate,
                 'ben_date'       => $benefitReceivedDate,
+                'rec_amount'     => $receivedAmount,
                 'next_date'      => $nextFollowupDate,
                 'notes'          => $notes,
                 'user_id'        => $userId,
@@ -997,7 +1028,8 @@ class MobileFollowupService
                 $parts[] = "Application submitted{$appRef}{$subOn}";
             } elseif ($status === 'Complete') {
                 $recOn = $benefitReceivedDate ? " on {$benefitReceivedDate}" : '';
-                $parts[] = "Benefit received confirmation{$recOn}";
+                $amtStr = $receivedAmount > 0 ? " (Amount: ₹" . number_format($receivedAmount, 2) . ")" : '';
+                $parts[] = "Benefit received confirmation{$recOn}{$amtStr}";
             }
 
             if ($notes) {
@@ -1151,6 +1183,7 @@ class MobileFollowupService
                 'application_number'     => $record['application_number'],
                 'submission_date'        => $record['submission_date'],
                 'benefit_received_date'  => $record['benefit_received_date'],
+                'received_amount'        => (float) ($record['received_amount'] ?? 0.00),
                 'next_followup_date'     => $record['next_followup_date'],
                 'notes'                  => $record['notes'],
                 'field_user_id'          => (int) $record['field_user_id'],

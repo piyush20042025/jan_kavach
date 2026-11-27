@@ -259,6 +259,16 @@ class MobileUser extends Model
                 $performance['field_visits'] ?? 0
             ),
 
+            'total_amount_distributed' => (float) $this->db->scalar(
+                "SELECT COALESCE(SUM(received_amount), 0)
+                   FROM mobile_scheme_followups
+                  WHERE field_user_id = :user_id
+                    AND status = 'Complete'",
+                [
+                    'user_id' => $userId,
+                ]
+            ),
+
             /*
              * Keep status breakdown for mobile UI.
              */

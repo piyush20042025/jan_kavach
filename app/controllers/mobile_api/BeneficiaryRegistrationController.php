@@ -316,7 +316,7 @@ class BeneficiaryRegistrationController extends Controller
             }
         }
 
-        $answers = (isset($data['answers']) && is_array($data['answers'])) ? $data['answers'] : [];
+        $answers = $this->normalizeAssessmentAnswers($data);
         $hasAadhaar = (
             $aadhaarDigits !== '' ||
             !empty($data['has_aadhaar']) ||
@@ -613,6 +613,13 @@ class BeneficiaryRegistrationController extends Controller
 
         $this->beneficiaries->update($id, $updateData);
 
+        if (isset($data['answers']) || isset($data['household']) || isset($data['has_children']) || isset($data['children_under_18']) || isset($data['children_in_school'])) {
+            $answers = $this->normalizeAssessmentAnswers($data);
+            if ($answers !== []) {
+                $this->beneficiaries->saveAssessment($id, $answers, $userId, !empty($data['complete']));
+            }
+        }
+
         Audit::modified(
             'API',
             'Beneficiary',
@@ -624,6 +631,153 @@ class BeneficiaryRegistrationController extends Controller
         );
 
         $this->jsonSuccess(['id' => $id], 'Beneficiary updated successfully.');
+    }
+
+    /**
+     * Normalize incoming assessment answers and resolve aliases / nested household fields.
+     */
+    private function normalizeAssessmentAnswers(array $data): array
+    {
+        $answers = (isset($data['answers']) && is_array($data['answers'])) ? $data['answers'] : [];
+        $household = (isset($data['household']) && is_array($data['household'])) ? $data['household'] : [];
+
+        // 1. has_children
+        if (!array_key_exists('has_children', $answers)) {
+            $candidate = $answers['have_children']
+                ?? $answers['has_child']
+                ?? $answers['do_you_have_children']
+                ?? $household['has_children']
+                ?? $household['have_children']
+                ?? $household['has_child']
+                ?? $household['do_you_have_children']
+                ?? $data['has_children']
+                ?? $data['have_children']
+                ?? $data['has_child']
+                ?? $data['do_you_have_children']
+                ?? null;
+            if ($candidate !== null && $candidate !== '') {
+                $answers['has_children'] = $candidate;
+            }
+        }
+
+        // 2. girl_child_count
+        if (!array_key_exists('girl_child_count', $answers)) {
+            $candidate = $answers['no_of_girl_child']
+                ?? $answers['girl_child']
+                ?? $answers['no_of_girls']
+                ?? $answers['girls_count']
+                ?? $household['girl_child_count']
+                ?? $household['no_of_girl_child']
+                ?? $household['girl_child']
+                ?? $data['girl_child_count']
+                ?? $data['no_of_girl_child']
+                ?? $data['girl_child']
+                ?? null;
+            if ($candidate !== null && $candidate !== '') {
+                $answers['girl_child_count'] = $candidate;
+            }
+        }
+
+        // 3. boy_child_count
+        if (!array_key_exists('boy_child_count', $answers)) {
+            $candidate = $answers['no_of_boy_child']
+                ?? $answers['boy_child']
+                ?? $answers['no_of_boys']
+                ?? $answers['boys_count']
+                ?? $household['boy_child_count']
+                ?? $household['no_of_boy_child']
+                ?? $household['boy_child']
+                ?? $data['boy_child_count']
+                ?? $data['no_of_boy_child']
+                ?? $data['boy_child']
+                ?? null;
+            if ($candidate !== null && $candidate !== '') {
+                $answers['boy_child_count'] = $candidate;
+            }
+        }
+
+        // 4. children_under_18
+        if (!array_key_exists('children_under_18', $answers)) {
+            $candidate = $answers['children_below_18']
+                ?? $answers['no_of_children_below_18']
+                ?? $answers['children_below_the_age_of_18']
+                ?? $answers['no_of_children_under_18']
+                ?? $answers['children_under_18_years']
+                ?? $answers['under_18_children']
+                ?? $household['children_under_18']
+                ?? $household['children_below_18']
+                ?? $household['no_of_children_below_18']
+                ?? $household['children_below_the_age_of_18']
+                ?? $data['children_under_18']
+                ?? $data['children_below_18']
+                ?? $data['no_of_children_below_18']
+                ?? $data['children_below_the_age_of_18']
+                ?? null;
+            if ($candidate !== null && $candidate !== '') {
+                $answers['children_under_18'] = $candidate;
+            }
+        }
+
+        // 5. children_in_school
+        if (!array_key_exists('children_in_school', $answers)) {
+            $candidate = $answers['children_enrolled_in_school']
+                ?? $answers['no_of_children_enrolled_in_school']
+                ?? $answers['children_enrolled_school']
+                ?? $answers['enrolled_in_school']
+                ?? $answers['children_school']
+                ?? $answers['school_going_children']
+                ?? $household['children_in_school']
+                ?? $household['children_enrolled_in_school']
+                ?? $household['enrolled_in_school']
+                ?? $data['children_in_school']
+                ?? $data['children_enrolled_in_school']
+                ?? $data['no_of_children_enrolled_in_school']
+                ?? null;
+            if ($candidate !== null && $candidate !== '') {
+                $answers['children_in_school'] = $candidate;
+            }
+        }
+
+        // Normalize has_children boolean/string representations
+        if (array_key_exists('has_children', $answers)) {
+            $hc = $answers['has_children'];
+            if (is_bool($hc)) {
+                $answers['has_children'] = $hc ? 'Yes' : 'No';
+            } elseif (is_numeric($hc)) {
+                $answers['has_children'] = ((int)$hc === 1) ? 'Yes' : 'No';
+            } elseif (is_string($hc)) {
+                $trimmed = trim($hc);
+                if (in_array(strtolower($trimmed), ['yes', '1', 'true', 'y'], true)) {
+                    $answers['has_children'] = 'Yes';
+                } elseif (in_array(strtolower($trimmed), ['no', '0', 'false', 'n'], true)) {
+                    $answers['has_children'] = 'No';
+                }
+            }
+        } else {
+            // Infer has_children = 'Yes' if any child count is positive
+            $hasPositiveCount = false;
+            foreach (['girl_child_count', 'boy_child_count', 'children_under_18', 'children_in_school'] as $k) {
+                if (isset($answers[$k]) && is_numeric($answers[$k]) && (float)$answers[$k] > 0) {
+                    $hasPositiveCount = true;
+                    break;
+                }
+            }
+            if ($hasPositiveCount) {
+                $answers['has_children'] = 'Yes';
+            }
+        }
+
+        // Normalize numeric values to integer/float while preserving 0 and '0'
+        foreach (['girl_child_count', 'boy_child_count', 'children_under_18', 'children_in_school'] as $k) {
+            if (array_key_exists($k, $answers)) {
+                $val = $answers[$k];
+                if ($val !== null && $val !== '' && is_numeric($val)) {
+                    $answers[$k] = (floor((float)$val) == (float)$val) ? (int)$val : (float)$val;
+                }
+            }
+        }
+
+        return $answers;
     }
 
     private function findMobileDuplicates(

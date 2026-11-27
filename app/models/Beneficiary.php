@@ -248,9 +248,16 @@ class Beneficiary extends Model
                 ));
                 continue;
             }
-            $map[$key] = $answer['value_bool'] !== null
-                ? ((int)$answer['value_bool'] === 1 ? 'Yes' : 'No')
-                : ($answer['value_number'] !== null ? $answer['value_number'] : $answer['value_text']);
+            if ($answer['value_bool'] !== null) {
+                $map[$key] = (int)$answer['value_bool'] === 1 ? 'Yes' : 'No';
+            } elseif ($answer['value_number'] !== null) {
+                $num = (float)$answer['value_number'];
+                $map[$key] = (($answer['input_type'] ?? '') === 'number' || floor($num) == $num)
+                    ? (int)$num
+                    : $num;
+            } else {
+                $map[$key] = $answer['value_text'];
+            }
         }
         return $map;
     }
@@ -555,7 +562,25 @@ class Beneficiary extends Model
             if ($raw === null || $raw === '') {
                 return [];
             }
-            return is_array($raw) ? array_map('strval', $raw) : [(string)$raw];
+            if (is_bool($raw)) {
+                return $raw ? ['Yes', '1', 'true'] : ['No', '0', 'false'];
+            }
+            $vals = is_array($raw) ? array_map('strval', $raw) : [(string)$raw];
+            $expanded = [];
+            foreach ($vals as $v) {
+                $expanded[] = $v;
+                $lower = strtolower(trim((string)$v));
+                if (in_array($lower, ['yes', '1', 'true', 'y'], true)) {
+                    $expanded[] = 'Yes';
+                    $expanded[] = '1';
+                    $expanded[] = 'true';
+                } elseif (in_array($lower, ['no', '0', 'false', 'n'], true)) {
+                    $expanded[] = 'No';
+                    $expanded[] = '0';
+                    $expanded[] = 'false';
+                }
+            }
+            return array_values(array_unique($expanded));
         };
 
         for ($pass = 0; $pass < 5; $pass++) {
@@ -567,9 +592,13 @@ class Beneficiary extends Model
                 $want = array_filter(array_map('trim',
                     explode(',', (string)($question['depends_on_value'] ?? ''))));
                 $have = $valueOf($question['depends_on_key']);
+
+                $wantLower = array_map('strtolower', $want);
+                $haveLower = array_map('strtolower', $have);
+
                 $met  = $want === []
                     ? $have !== []
-                    : array_intersect($want, $have) !== [];
+                    : array_intersect($wantLower, $haveLower) !== [];
 
                 if (!$met) {
                     unset($answers[$key]);
@@ -638,6 +667,9 @@ class Beneficiary extends Model
                     if ($number === null) {
                         continue;
                     }
+                    $text = ($type === 'number' && floor($number) == $number)
+                        ? (string)(int)$number
+                        : (string)$number;
                 } elseif ($type === 'date') {
                     $time = strtotime((string)$raw);
                     $date = $time ? date('Y-m-d', $time) : null;
