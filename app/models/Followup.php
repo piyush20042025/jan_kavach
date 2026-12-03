@@ -198,7 +198,8 @@ class Followup extends Model
         // so records submitted by the mobile app appear on the web dashboard.
         [$scopeSql, $bindings] = Scope::clause('b');
         $where = [$scopeSql, 'a.deleted_at IS NULL', 'b.deleted_at IS NULL',
-                  'a.next_followup_date IS NOT NULL', 'a.benefit_received = 0'];
+                  'a.next_followup_date IS NOT NULL', 'a.benefit_received = 0',
+                  "NOT EXISTS (SELECT 1 FROM mobile_scheme_followups msf_done WHERE msf_done.beneficiary_id = a.beneficiary_id AND msf_done.scheme_id = a.scheme_id AND msf_done.status = 'Complete')"];
 
         if (!empty($filters['state_id'])) {
             $where[] = 'a.state_id = :d_state';
@@ -227,7 +228,6 @@ class Followup extends Model
             $mobileScopeSql,
             'mb.deleted_at IS NULL',
             "msf.status = 'Pending'",
-            'msf.next_followup_date IS NOT NULL',
             'msf.application_id IS NULL',
             'NOT EXISTS (SELECT 1 FROM beneficiary_scheme_applications a2 WHERE a2.beneficiary_id = msf.beneficiary_id AND a2.scheme_id = msf.scheme_id AND a2.deleted_at IS NULL)',
         ];
@@ -242,9 +242,9 @@ class Followup extends Model
 
         $mobileRow = $this->db->selectOne(
             'SELECT
-                SUM(CASE WHEN msf.next_followup_date < CURDATE() THEN 1 ELSE 0 END) AS overdue,
-                SUM(CASE WHEN msf.next_followup_date = CURDATE() THEN 1 ELSE 0 END) AS today,
-                SUM(CASE WHEN msf.next_followup_date > CURDATE()
+                SUM(CASE WHEN msf.next_followup_date IS NOT NULL AND msf.next_followup_date < CURDATE() THEN 1 ELSE 0 END) AS overdue,
+                SUM(CASE WHEN msf.next_followup_date IS NOT NULL AND msf.next_followup_date = CURDATE() THEN 1 ELSE 0 END) AS today,
+                SUM(CASE WHEN msf.next_followup_date IS NOT NULL AND msf.next_followup_date > CURDATE()
                           AND msf.next_followup_date <= DATE_ADD(CURDATE(), INTERVAL 7 DAY) THEN 1 ELSE 0 END) AS upcoming,
                 COUNT(*) AS total
              FROM mobile_scheme_followups msf
@@ -266,7 +266,8 @@ class Followup extends Model
     {
         [$scopeSql, $bindings] = Scope::clause('b');
         $where = [$scopeSql, 'a.deleted_at IS NULL', 'b.deleted_at IS NULL',
-                  'a.next_followup_date IS NOT NULL', 'a.benefit_received = 0'];
+                  'a.next_followup_date IS NOT NULL', 'a.benefit_received = 0',
+                  "NOT EXISTS (SELECT 1 FROM mobile_scheme_followups msf_done WHERE msf_done.beneficiary_id = a.beneficiary_id AND msf_done.scheme_id = a.scheme_id AND msf_done.status = 'Complete')"];
         $where[] = match ($bucket) {
             'today'    => 'a.next_followup_date = CURDATE()',
             'upcoming' => 'a.next_followup_date > CURDATE() AND a.next_followup_date <= DATE_ADD(CURDATE(), INTERVAL 7 DAY)',

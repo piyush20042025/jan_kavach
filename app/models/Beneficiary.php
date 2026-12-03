@@ -26,6 +26,7 @@ class Beneficiary extends Model
         'current_state_id', 'current_district_id', 'current_block_id', 'current_gram_panchayat_id', 'current_village_id',
         'current_village_name', 'current_post_office', 'current_address_line', 'current_pincode', 'current_area_type',
         'record_status', 'assessment_status', 'last_assessed_at', 'last_matched_at',
+        'already_applied_survey_completed', 'already_applied_survey_at', 'already_applied_survey_by',
         'consent_given', 'consent_date', 'field_user_id', 'remarks',
     ];
 
@@ -316,6 +317,10 @@ class Beneficiary extends Model
                        th.name AS theme_name, th.color AS theme_color,
                        pl.rank_value AS priority_rank,
                        sa.name AS service_approach,
+                       msf.status AS followup_status,
+                       msf.notes AS followup_notes,
+                       msf.benefit_received_date AS followup_benefit_date,
+                       msf.received_amount AS followup_received_amount,
                        (SELECT a.id FROM beneficiary_scheme_applications a
                          WHERE a.beneficiary_id = m.beneficiary_id AND a.scheme_id = m.scheme_id
                            AND a.deleted_at IS NULL LIMIT 1) AS application_id
@@ -324,6 +329,8 @@ class Beneficiary extends Model
                   LEFT JOIN scheme_themes th   ON th.id = s.theme_id
                   LEFT JOIN priority_levels pl ON pl.id = s.priority_id
                   LEFT JOIN service_approaches sa ON sa.id = s.service_approach_id
+                  LEFT JOIN mobile_scheme_followups msf
+                         ON msf.beneficiary_id = m.beneficiary_id AND msf.scheme_id = m.scheme_id
                  WHERE m.beneficiary_id = :id';
         if ($onlyPositive) {
             $sql .= " AND m.eligibility_status <> 'Not Eligible'";
@@ -336,9 +343,11 @@ class Beneficiary extends Model
                                'Needs Verification',
                                'Not Eligible'
                            ) ASC,
+                           CASE WHEN m.eligibility_status = 'Potentially Eligible' THEN m.missing_doc_count ELSE 0 END ASC,
                            CASE WHEN s.priority_id IS NULL THEN 1 ELSE 0 END ASC,
                            s.priority_id ASC,
-                           s.id ASC";
+                           s.id ASC,
+                           m.member_id ASC";
 
         return $this->db->select($sql, ['id' => $beneficiaryId]);
     }

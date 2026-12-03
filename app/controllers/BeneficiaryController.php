@@ -446,6 +446,7 @@ class BeneficiaryController extends Controller
             'name'     => 'required|string|max:150|no_html',
             'relation' => 'nullable|string|max:60',
             'gender'   => 'nullable|in:Male,Female,Other',
+            'dob'      => 'nullable|date',
             'age'      => 'nullable|integer|between:0,120',
         ], ['name' => 'Member Name']);
 
@@ -454,27 +455,57 @@ class BeneficiaryController extends Controller
             $this->back('/beneficiaries/' . (int)$id);
         }
 
-        $this->db->insert('beneficiary_members', [
-            'beneficiary_id'  => (int)$id,
+        $dob = $this->request->post('dob') ? date('Y-m-d', strtotime((string)$this->request->post('dob'))) : null;
+        $age = null;
+        if ($dob && function_exists('age_from_dob')) {
+            $age = age_from_dob($dob);
+        } elseif ($this->request->post('age') !== null && $this->request->post('age') !== '') {
+            $age = $this->request->int('age');
+        }
+
+        $memberData = [
             'name'            => (string)$this->request->post('name'),
             'relation'        => $this->request->post('relation') ?: null,
             'gender'          => $this->request->post('gender') ?: null,
-            'age'             => $this->request->int('age'),
+            'dob'             => $dob,
+            'age'             => $age,
             'education_level' => $this->request->post('education_level') ?: null,
             'occupation'      => $this->request->post('occupation') ?: null,
             'is_disabled'     => $this->request->bool('is_disabled') ? 1 : 0,
             'is_student'      => $this->request->bool('is_student') ? 1 : 0,
             'remarks'         => $this->request->post('remarks') ?: null,
-        ]);
+        ];
+
+        $memberId = $this->request->int('member_id');
+        if ($memberId) {
+            $exists = $this->db->scalar('SELECT id FROM beneficiary_members WHERE id = :m AND beneficiary_id = :b',
+                ['m' => $memberId, 'b' => (int)$id]);
+            if ($exists) {
+                $this->db->update('beneficiary_members', $memberData, ['id' => $memberId]);
+                $msg = 'Household member updated.';
+            } else {
+                $memberData['beneficiary_id'] = (int)$id;
+                $this->db->insert('beneficiary_members', $memberData);
+                $msg = 'Household member added.';
+            }
+        } else {
+            $memberData['beneficiary_id'] = (int)$id;
+            $this->db->insert('beneficiary_members', $memberData);
+            $msg = 'Household member added.';
+        }
+
+        // Re-run matching automatically
+        $engine = new \JanKavach\Libraries\EligibilityEngine($this->db);
+        $engine->matchAndStore((int)$id, true);
 
         Audit::log('Beneficiaries', 'Modified', [
             'entity_type'  => 'Beneficiary',
             'entity_id'    => (int)$id,
             'entity_label' => $beneficiary['name'],
-            'description'  => 'Household member added: ' . $this->request->post('name'),
+            'description'  => $msg . ': ' . $this->request->post('name'),
         ]);
 
-        Flash::success('Household member added.');
+        Flash::success($msg);
         $this->back('/beneficiaries/' . (int)$id);
     }
 
@@ -485,6 +516,10 @@ class BeneficiaryController extends Controller
 
         $this->db->execute('DELETE FROM beneficiary_members WHERE id = :m AND beneficiary_id = :b',
             ['m' => (int)$memberId, 'b' => (int)$id]);
+
+        // Re-run matching automatically
+        $engine = new \JanKavach\Libraries\EligibilityEngine($this->db);
+        $engine->matchAndStore((int)$id, true);
 
         Flash::success('Household member removed.');
         $this->back('/beneficiaries/' . (int)$id);

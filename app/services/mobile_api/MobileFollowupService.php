@@ -7,11 +7,36 @@ use JanKavach\Core\Database;
 
 class MobileFollowupService
 {
+    public const ALREADY_APPLIED_NOTES = 'Already applied prior to enrollment';
+    public const ALREADY_APPLIED_CLEARED_NOTES = 'Already applied status cleared by admin';
+
     private Database $db;
+    private static ?bool $surveyColumnsAvailable = null;
 
     public function __construct()
     {
         $this->db = Database::getInstance();
+    }
+
+    /**
+     * Detect whether the already_applied_survey_* columns exist on `beneficiaries`.
+     * Allows code to operate safely both before and after DB migration execution.
+     */
+    public function hasSurveyCompletionColumns(): bool
+    {
+        if (self::$surveyColumnsAvailable !== null) {
+            return self::$surveyColumnsAvailable;
+        }
+        try {
+            $cols = $this->db->select("SHOW COLUMNS FROM beneficiaries WHERE Field LIKE 'already_applied_survey_%'");
+            $fields = array_column($cols, 'Field');
+            self::$surveyColumnsAvailable = in_array('already_applied_survey_completed', $fields, true)
+                && in_array('already_applied_survey_at', $fields, true)
+                && in_array('already_applied_survey_by', $fields, true);
+        } catch (\Throwable $e) {
+            self::$surveyColumnsAvailable = false;
+        }
+        return self::$surveyColumnsAvailable;
     }
 
     /**
@@ -1263,5 +1288,493 @@ class MobileFollowupService
         }
 
         return $dateStr;
+    }
+
+    /**
+     * Fetch mobile-consistent Already Applied Schemes checklist state for a beneficiary.
+     * Displays ONLY 100% Eligible schemes (Potentially Eligible, Needs Verification, Not Eligible excluded).
+     */
+    public function alreadyAppliedState(int $beneficiaryId): array
+    {
+        $selectExtra = $this->hasSurveyCompletionColumns()
+            ? ', b.already_applied_survey_completed, b.already_applied_survey_at, b.already_applied_survey_by'
+            : '';
+
+        $beneficiary = $this->db->selectOne(
+            "SELECT b.id, b.beneficiary_code, b.name, b.field_user_id, b.state_id, b.district_id, b.last_matched_at{$selectExtra}
+               FROM beneficiaries b
+              WHERE b.id = :id AND b.deleted_at IS NULL
+              LIMIT 1",
+            ['id' => $beneficiaryId]
+        );
+        if (!$beneficiary) {
+            throw new \RuntimeException('Beneficiary not found.');
+        }
+
+        // Only 100% Eligible schemes are included in the Already Applied checklist.
+        // Deduplicate by scheme_id so child-level matches map 1:1 to mobile_scheme_followups (beneficiary_id, scheme_id).
+        $eligibleRows = $this->db->select(
+            "SELECT m.scheme_id, m.member_id, m.member_name, m.eligibility_status, m.match_percent,
+                    s.scheme_code, s.name AS scheme_name, s.short_name, s.scheme_level, s.priority_id,
+                    th.name AS theme_name, th.color AS theme_color
+               FROM beneficiary_scheme_matches m
+               JOIN schemes s ON s.id = m.scheme_id
+               LEFT JOIN scheme_themes th ON th.id = s.theme_id
+              WHERE m.beneficiary_id = :b_id
+                AND m.is_dismissed = 0
+                AND m.eligibility_status = 'Eligible'
+                AND s.deleted_at IS NULL
+              ORDER BY
+                CASE WHEN s.priority_id IS NULL THEN 1 ELSE 0 END ASC,
+                s.priority_id ASC,
+                s.id ASC,
+                m.member_id ASC",
+            ['b_id' => $beneficiaryId]
+        );
+
+        $msfRows = $this->db->select(
+            'SELECT scheme_id, application_id, status, pending_reason, benefit_received_date, received_amount, notes, updated_at
+               FROM mobile_scheme_followups
+              WHERE beneficiary_id = :b_id',
+            ['b_id' => $beneficiaryId]
+        );
+        $msfByScheme = [];
+        foreach ($msfRows as $r) {
+            $msfByScheme[(int)$r['scheme_id']] = $r;
+        }
+
+        $benefitRows = $this->db->select(
+            'SELECT scheme_id, id, received_date, amount
+               FROM benefits_received
+              WHERE beneficiary_id = :b_id',
+            ['b_id' => $beneficiaryId]
+        );
+        $benefitByScheme = [];
+        foreach ($benefitRows as $r) {
+            $benefitByScheme[(int)$r['scheme_id']] = $r;
+        }
+
+        $appRows = $this->db->select(
+            'SELECT a.id, a.scheme_id, a.status_id, a.benefit_received, a.benefit_amount, st.code AS status_code, st.name AS status_name
+               FROM beneficiary_scheme_applications a
+               LEFT JOIN application_statuses st ON st.id = a.status_id
+              WHERE a.beneficiary_id = :b_id AND a.deleted_at IS NULL',
+            ['b_id' => $beneficiaryId]
+        );
+        $appByScheme = [];
+        foreach ($appRows as $r) {
+            $appByScheme[(int)$r['scheme_id']] = $r;
+        }
+
+        $schemesById = [];
+        foreach ($eligibleRows as $row) {
+            $sid = (int)$row['scheme_id'];
+            if (!isset($schemesById[$sid])) {
+                $schemesById[$sid] = [
+                    'scheme_id'     => $sid,
+                    'scheme_code'   => $row['scheme_code'],
+                    'scheme_name'   => $row['scheme_name'],
+                    'short_name'    => $row['short_name'],
+                    'scheme_level'  => $row['scheme_level'],
+                    'theme_name'    => $row['theme_name'],
+                    'theme_color'   => $row['theme_color'],
+                    'child_names'   => [],
+                ];
+            }
+            if (!empty($row['member_id']) && !empty($row['member_name'])) {
+                $schemesById[$sid]['child_names'][] = $row['member_name'];
+            }
+        }
+
+        $checklist = [];
+        $selectedIds = [];
+        $lockedIds = [];
+
+        foreach ($schemesById as $sid => $item) {
+            $msf = $msfByScheme[$sid] ?? null;
+            $ben = $benefitByScheme[$sid] ?? null;
+            $app = $appByScheme[$sid] ?? null;
+
+            $notesTrimmed = trim((string)($msf['notes'] ?? ''));
+            $msfIsAlreadyApplied = $msf !== null
+                && $msf['status'] === 'Complete'
+                && $notesTrimmed === self::ALREADY_APPLIED_NOTES
+                && (float)($msf['received_amount'] ?? 0) == 0.0;
+
+            $isGenuineBenefit = false;
+            $lockedReason = null;
+
+            if ($ben !== null) {
+                $isGenuineBenefit = true;
+                $lockedReason = 'Benefit received record exists';
+            } elseif ($msf !== null && $msf['status'] === 'Complete' && !$msfIsAlreadyApplied) {
+                $isGenuineBenefit = true;
+                $lockedReason = ((float)($msf['received_amount'] ?? 0) > 0)
+                    ? 'Benefit amount already recorded'
+                    : 'Scheme already completed in follow-up';
+            } elseif ($app !== null && (int)$app['benefit_received'] === 1 && !$msfIsAlreadyApplied) {
+                $isGenuineBenefit = true;
+                $lockedReason = 'Application marked Benefit Received';
+            } elseif ($app !== null && !empty($app['benefit_amount']) && (float)$app['benefit_amount'] > 0) {
+                $isGenuineBenefit = true;
+                $lockedReason = 'Application benefit amount recorded';
+            }
+
+            $isAlreadyApplied = !$isGenuineBenefit && $msfIsAlreadyApplied;
+
+            if ($isAlreadyApplied) {
+                $selectedIds[] = $sid;
+            }
+            if ($isGenuineBenefit) {
+                $lockedIds[] = $sid;
+            }
+
+            $item['child_names'] = array_values(array_unique($item['child_names']));
+            $item['is_already_applied'] = $isAlreadyApplied;
+            $item['is_locked'] = $isGenuineBenefit;
+            $item['locked_reason'] = $lockedReason;
+            $item['followup_status'] = $msf['status'] ?? null;
+            $item['benefit_received_date'] = $msf['benefit_received_date'] ?? null;
+            $checklist[] = $item;
+        }
+
+        // Determine survey_completed flag (column if migrated, else audit log fallback, or existing mobile selections)
+        $surveyCompleted = false;
+        $surveyCompletedAt = null;
+        if ($this->hasSurveyCompletionColumns()) {
+            $surveyCompleted = (int)($beneficiary['already_applied_survey_completed'] ?? 0) === 1;
+            $surveyCompletedAt = $beneficiary['already_applied_survey_at'] ?? null;
+        } else {
+            $auditRow = $this->db->selectOne(
+                "SELECT created_at FROM audit_logs
+                  WHERE entity_type = 'AlreadyAppliedSurvey' AND entity_id = :b_id
+                  ORDER BY id DESC LIMIT 1",
+                ['b_id' => $beneficiaryId]
+            );
+            if ($auditRow) {
+                $surveyCompleted = true;
+                $surveyCompletedAt = $auditRow['created_at'];
+            }
+        }
+
+        // Backward compatibility with Mobile app (which sets Complete rows without setting survey_completed column)
+        if (!$surveyCompleted && count($selectedIds) > 0) {
+            $surveyCompleted = true;
+        }
+
+        return [
+            'beneficiary_id'            => $beneficiaryId,
+            'survey_completed'          => $surveyCompleted,
+            'survey_completed_at'       => $surveyCompletedAt,
+            'eligible_schemes'          => $checklist,
+            'selected_scheme_ids'       => $selectedIds,
+            'locked_scheme_ids'         => $lockedIds,
+            'eligible_count'            => count($checklist),
+            'already_applied_count'     => count($selectedIds),
+            'actionable_eligible_count' => max(0, count($checklist) - count($selectedIds) - count($lockedIds)),
+        ];
+    }
+
+    /**
+     * Save Web Admin Already Applied Schemes selection idempotently.
+     * - Stores new selections identically to Mobile in mobile_scheme_followups
+     *   (status = 'Complete', notes = 'Already applied prior to enrollment', received_amount = 0.00).
+     * - Safely reverts unselected previously-applied schemes back to Pending ('Not applied yet', next_followup_date = NULL).
+     * - Never overwrites genuine benefit-received records or creates duplicate application_followups history.
+     * - Saves server-side survey completion even when 0 schemes are selected.
+     */
+    public function syncAlreadyAppliedSchemes(int $beneficiaryId, array $selectedSchemeIds, int $actorUserId): array
+    {
+        $beneficiary = $this->db->selectOne(
+            'SELECT id, beneficiary_code, name, field_user_id, state_id, district_id
+               FROM beneficiaries
+              WHERE id = :id AND deleted_at IS NULL
+              LIMIT 1',
+            ['id' => $beneficiaryId]
+        );
+        if (!$beneficiary) {
+            throw new \RuntimeException('Beneficiary not found.');
+        }
+
+        $requestedIds = array_values(array_unique(array_filter(
+            array_map('intval', $selectedSchemeIds),
+            static fn(int $id): bool => $id > 0
+        )));
+
+        $currentState = $this->alreadyAppliedState($beneficiaryId);
+        $validEligibleIds = array_column($currentState['eligible_schemes'], 'scheme_id');
+        $lockedIds = $currentState['locked_scheme_ids'];
+        $currentlyAppliedIds = $currentState['selected_scheme_ids'];
+
+        $allowedSelectedIds = array_values(array_diff(
+            array_intersect($requestedIds, $validEligibleIds),
+            $lockedIds
+        ));
+
+        $toAdd = array_values(array_diff($allowedSelectedIds, $currentlyAppliedIds));
+        $toRemove = array_values(array_diff($currentlyAppliedIds, $allowedSelectedIds));
+
+        $today = date('Y-m-d');
+        $stateId = !empty($beneficiary['state_id']) ? (int)$beneficiary['state_id'] : null;
+        $districtId = !empty($beneficiary['district_id']) ? (int)$beneficiary['district_id'] : null;
+        $responsibleUserId = !empty($beneficiary['field_user_id']) ? (int)$beneficiary['field_user_id'] : $actorUserId;
+
+        $this->db->transaction(function () use (
+            $beneficiaryId, $actorUserId, $responsibleUserId, $stateId, $districtId, $today,
+            $toAdd, $toRemove
+        ) {
+            // 1. Mark newly checked schemes as Complete / Already applied prior to enrollment
+            foreach ($toAdd as $schemeId) {
+                $existingAppId = (int)$this->db->scalar(
+                    'SELECT id FROM beneficiary_scheme_applications
+                      WHERE beneficiary_id = :b_id AND scheme_id = :s_id AND deleted_at IS NULL
+                      ORDER BY id DESC LIMIT 1',
+                    ['b_id' => $beneficiaryId, 's_id' => $schemeId]
+                );
+                $applicationId = $existingAppId > 0 ? $existingAppId : null;
+
+                $this->db->run(
+                    "INSERT INTO mobile_scheme_followups (
+                        beneficiary_id, scheme_id, application_id, status, pending_reason,
+                        document_type_id, document_issue_type, document_issue_description, document_issue_date,
+                        benefit_received_date, received_amount, next_followup_date, notes, field_user_id
+                     ) VALUES (
+                        :b_id, :s_id, :app_id, 'Complete', NULL,
+                        NULL, NULL, NULL, NULL,
+                        :ben_date, 0.00, NULL, :notes, :user_id
+                     ) ON DUPLICATE KEY UPDATE
+                        application_id = COALESCE(VALUES(application_id), application_id),
+                        status = 'Complete',
+                        pending_reason = NULL,
+                        document_type_id = NULL,
+                        document_issue_type = NULL,
+                        document_issue_description = NULL,
+                        document_issue_date = NULL,
+                        benefit_received_date = VALUES(benefit_received_date),
+                        received_amount = 0.00,
+                        next_followup_date = NULL,
+                        notes = VALUES(notes),
+                        field_user_id = VALUES(field_user_id),
+                        updated_at = CURRENT_TIMESTAMP",
+                    [
+                        'b_id'     => $beneficiaryId,
+                        's_id'     => $schemeId,
+                        'app_id'   => $applicationId,
+                        'ben_date' => $today,
+                        'notes'    => self::ALREADY_APPLIED_NOTES,
+                        'user_id'  => $actorUserId,
+                    ]
+                );
+
+                // Sync Web Admin follow-up log without overwriting genuine beneficiary_scheme_applications
+                // and without duplicating application_followups rows for the same day/status.
+                $this->upsertDailyApplicationFollowup(
+                    $beneficiaryId,
+                    $schemeId,
+                    $applicationId,
+                    $today,
+                    'Home Visit',
+                    'Already applied prior to enrollment (recorded via Web Admin). Notes: ' . self::ALREADY_APPLIED_NOTES,
+                    10, // BENEFIT_RECEIVED (matches MobileFollowupService::recordFollowup mapping)
+                    'Resolved',
+                    null,
+                    $responsibleUserId,
+                    $actorUserId,
+                    $stateId,
+                    $districtId
+                );
+            }
+
+            // 2. Safely revert unchecked previously-applied schemes back to Pending (next_followup_date = NULL)
+            foreach ($toRemove as $schemeId) {
+                $existingRow = $this->db->selectOne(
+                    'SELECT id, application_id, status, received_amount, notes
+                       FROM mobile_scheme_followups
+                      WHERE beneficiary_id = :b_id AND scheme_id = :s_id
+                      LIMIT 1',
+                    ['b_id' => $beneficiaryId, 's_id' => $schemeId]
+                );
+
+                // Double-check genuine-benefit guard before touching row
+                if (!$existingRow
+                    || $existingRow['status'] !== 'Complete'
+                    || trim((string)($existingRow['notes'] ?? '')) !== self::ALREADY_APPLIED_NOTES
+                    || (float)($existingRow['received_amount'] ?? 0) != 0.0) {
+                    continue;
+                }
+
+                $this->db->run(
+                    "UPDATE mobile_scheme_followups
+                        SET status = 'Pending',
+                            pending_reason = 'Not applied yet',
+                            benefit_received_date = NULL,
+                            received_amount = 0.00,
+                            next_followup_date = NULL,
+                            notes = :cleared_notes,
+                            field_user_id = :user_id,
+                            updated_at = CURRENT_TIMESTAMP
+                      WHERE id = :id
+                        AND status = 'Complete'
+                        AND received_amount = 0.00
+                        AND notes = :already_notes",
+                    [
+                        'id'            => (int)$existingRow['id'],
+                        'cleared_notes' => self::ALREADY_APPLIED_CLEARED_NOTES,
+                        'user_id'       => $actorUserId,
+                        'already_notes' => self::ALREADY_APPLIED_NOTES,
+                    ]
+                );
+
+                $appId = !empty($existingRow['application_id']) ? (int)$existingRow['application_id'] : null;
+
+                // Preserve existing follow-up history; record/update today's reversal entry cleanly as Pending
+                $this->upsertDailyApplicationFollowup(
+                    $beneficiaryId,
+                    $schemeId,
+                    $appId,
+                    $today,
+                    'Phone Call',
+                    'Already-applied selection removed via Web Admin; scheme returned to pending follow-up.',
+                    4, // READY_TO_APPLY
+                    'Pending',
+                    null,
+                    $responsibleUserId,
+                    $actorUserId,
+                    $stateId,
+                    $districtId
+                );
+            }
+
+            // 3. Persist server-side survey completion (supports zero selections!)
+            if ($this->hasSurveyCompletionColumns()) {
+                $this->db->execute(
+                    'UPDATE beneficiaries
+                        SET already_applied_survey_completed = 1,
+                            already_applied_survey_at = NOW(),
+                            already_applied_survey_by = :user_id
+                      WHERE id = :id',
+                    ['user_id' => $actorUserId, 'id' => $beneficiaryId]
+                );
+            }
+        });
+
+        // Audit trail (also acts as zero-selection fallback prior to migration execution)
+        if ($toAdd !== [] || $toRemove !== [] || !$currentState['survey_completed']) {
+            try {
+                Audit::log('Matching', 'Modified', [
+                    'entity_type'  => 'AlreadyAppliedSurvey',
+                    'entity_id'    => $beneficiaryId,
+                    'entity_label' => $beneficiary['beneficiary_code'] . ' - ' . $beneficiary['name'],
+                    'description'  => sprintf(
+                        'Already-applied schemes survey saved (%d selected, %d added, %d unselected).',
+                        count($allowedSelectedIds),
+                        count($toAdd),
+                        count($toRemove)
+                    ),
+                    'new_values'   => [
+                        'selected_scheme_ids' => $allowedSelectedIds,
+                        'added_scheme_ids'    => $toAdd,
+                        'removed_scheme_ids'  => $toRemove,
+                    ],
+                ]);
+            } catch (\Throwable $e) {
+                // Non-critical audit log failure should not break workflow
+            }
+        }
+
+        $updatedState = $this->alreadyAppliedState($beneficiaryId);
+        $updatedState['added_count'] = count($toAdd);
+        $updatedState['removed_count'] = count($toRemove);
+        return $updatedState;
+    }
+
+    /**
+     * Upsert today's application_followups record for a beneficiary-scheme-status combination
+     * so repeated submissions or same-day toggles never create duplicate history rows.
+     */
+    private function upsertDailyApplicationFollowup(
+        int $beneficiaryId,
+        int $schemeId,
+        ?int $applicationId,
+        string $followupDate,
+        string $followupType,
+        string $discussion,
+        int $statusId,
+        string $outcome,
+        ?string $nextFollowupDate,
+        int $responsibleUserId,
+        int $actorUserId,
+        ?int $stateId,
+        ?int $districtId
+    ): void {
+        $existingId = (int)$this->db->scalar(
+            'SELECT id FROM application_followups
+              WHERE beneficiary_id = :b_id
+                AND scheme_id = :s_id
+                AND followup_date = :f_date
+                AND status_id = :status_id
+              ORDER BY id DESC LIMIT 1',
+            [
+                'b_id'      => $beneficiaryId,
+                's_id'      => $schemeId,
+                'f_date'    => $followupDate,
+                'status_id' => $statusId,
+            ]
+        );
+
+        if ($existingId > 0) {
+            $this->db->run(
+                'UPDATE application_followups SET
+                    application_id = COALESCE(:app_id, application_id),
+                    followup_type = :f_type,
+                    discussion = :discussion,
+                    outcome = :outcome,
+                    next_followup_date = :next_date,
+                    responsible_user_id = :resp_id,
+                    state_id = :state_id,
+                    district_id = :district_id,
+                    updated_at = CURRENT_TIMESTAMP
+                 WHERE id = :id',
+                [
+                    'id'          => $existingId,
+                    'app_id'      => $applicationId,
+                    'f_type'      => $followupType,
+                    'discussion'  => $discussion,
+                    'outcome'     => $outcome,
+                    'next_date'   => $nextFollowupDate,
+                    'resp_id'     => $responsibleUserId,
+                    'state_id'    => $stateId,
+                    'district_id' => $districtId,
+                ]
+            );
+            return;
+        }
+
+        $this->db->run(
+            'INSERT INTO application_followups (
+                application_id, beneficiary_id, scheme_id, followup_date, followup_type,
+                discussion, status_id, outcome, next_followup_date, responsible_user_id,
+                state_id, district_id, created_by, created_at, updated_at
+             ) VALUES (
+                :app_id, :b_id, :s_id, :f_date, :f_type,
+                :discussion, :status_id, :outcome, :next_date, :resp_id,
+                :state_id, :district_id, :created_by, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP
+             )',
+            [
+                'app_id'      => $applicationId,
+                'b_id'        => $beneficiaryId,
+                's_id'        => $schemeId,
+                'f_date'      => $followupDate,
+                'f_type'      => $followupType,
+                'discussion'  => $discussion,
+                'status_id'   => $statusId,
+                'outcome'     => $outcome,
+                'next_date'   => $nextFollowupDate,
+                'resp_id'     => $responsibleUserId,
+                'state_id'    => $stateId,
+                'district_id' => $districtId,
+                'created_by'  => $actorUserId,
+            ]
+        );
     }
 }

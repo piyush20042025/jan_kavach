@@ -7,35 +7,23 @@ use JanKavach\Core\Database;
 use JanKavach\Core\Logger;
 
 /**
- * SCHEME ELIGIBILITY / MATCHING ENGINE  (specification sections 9 and 20)
+ * SCHEME ELIGIBILITY / MATCHING ENGINE
  *
- * The engine holds no knowledge of any particular scheme.  It reads
- * `scheme_eligibility_rules` and evaluates them against a beneficiary
- * profile assembled from the beneficiary, household and assessment tables.
- * Adding a scheme, or changing what a scheme requires, is therefore a data
- * change - no code is touched.
+ * Implements Model 1: Deterministic Two-Tier Matching:
+ * - Tier 1: Intrinsic Qualification Gate (Pass, Fail -> Not Eligible 0%, Unknown -> Needs Verification 0%)
+ * - Tier 2: Document / Proof Verification Gate (Pass all qualifications -> Eligible 100% if all docs present,
+ *           Potentially Eligible 100% if required documents/proof pending)
  *
- * Rule semantics
- * --------------
- *   rules sharing a `rule_group` are ANDed;  separate groups are ORed
- *   (the best-scoring group wins, so a scheme can express alternative
- *   qualifying routes).
+ * Evaluation Scopes:
+ * - Household-level schemes (evaluated against household profile and counts)
+ * - Individual-child-level schemes (evaluated per child using child attributes)
  *
- *   is_mandatory = 1  a failure disqualifies outright  -> "Not Eligible"
- *   is_mandatory = 0  a failure only reduces the match percentage
- *
- *   A rule whose attribute has no recorded value is neither passed nor
- *   failed: it is counted as UNKNOWN, which keeps the beneficiary in
- *   "Needs Verification" rather than wrongly including or excluding them.
- *
- * Grading
- * -------
- *   match % = (weight of passed rules / weight of all rules in the group)
- *
- *   mandatory failure                      -> Not Eligible
- *   no unknowns and % >= eligible_threshold-> Eligible
- *   % >= potential_threshold               -> Potentially Eligible
- *   otherwise                              -> Needs Verification
+ * Residence Bases:
+ * - Permanent domicile required
+ * - Current residence accepted
+ * - Either permanent or current state accepted
+ * - National scheme
+ * - Multiple explicitly applicable states
  */
 class EligibilityEngine
 {
@@ -102,8 +90,31 @@ class EligibilityEngine
         if ($beneficiary['land_holding_acres'] !== null) {
             $profile['land_holding'] = $beneficiary['land_holding_acres'];
         }
+        if (!empty($beneficiary['aadhaar_last4']) && empty($profile['aadhaar_last4'])) {
+            $profile['aadhaar_last4'] = $beneficiary['aadhaar_last4'];
+        }
 
-        // ---- assessment answers --------------------------------------
+        // ---- Address and Residence fields ----------------------------
+        $profile['state_id'] = isset($beneficiary['state_id']) ? (int)$beneficiary['state_id'] : null;
+        $profile['permanent_state_id'] = $profile['state_id'];
+        $profile['district_id'] = isset($beneficiary['district_id']) ? (int)$beneficiary['district_id'] : null;
+        $profile['permanent_district_id'] = $profile['district_id'];
+        $profile['same_as_permanent_address'] = (int)($beneficiary['same_as_permanent_address'] ?? 0);
+
+        $currState = $profile['same_as_permanent_address'] === 1
+            ? $profile['state_id']
+            : (isset($beneficiary['current_state_id']) && $beneficiary['current_state_id'] !== null ? (int)$beneficiary['current_state_id'] : null);
+        $currDistrict = $profile['same_as_permanent_address'] === 1
+            ? $profile['district_id']
+            : (isset($beneficiary['current_district_id']) && $beneficiary['current_district_id'] !== null ? (int)$beneficiary['current_district_id'] : null);
+
+        $profile['current_state_id'] = $currState;
+        $profile['current_district_id'] = $currDistrict;
+
+        $resStates = array_values(array_unique(array_filter([$profile['state_id'], $profile['current_state_id']])));
+        $profile['residence_state_id'] = $resStates;
+
+        // ---- assessment answers & profile attributes -----------------
         $rows = $this->db->select(
             'SELECT attribute_key, value_text, value_number, value_bool, value_date
                FROM beneficiary_profile_attributes WHERE beneficiary_id = :id',
@@ -125,18 +136,56 @@ class EligibilityEngine
             }
         }
 
+        // ---- Household Members and Individual Child Profiles ----------
+        $memberRows = $this->db->select(
+            'SELECT id, beneficiary_id, name, relation, gender, dob, age, education_level, occupation, is_disabled, is_student, remarks
+               FROM beneficiary_members
+              WHERE beneficiary_id = :id
+              ORDER BY id',
+            ['id' => $beneficiaryId]
+        );
+
+        $children = [];
+        foreach ($memberRows as $m) {
+            $dobAge = (!empty($m['dob']) && function_exists('age_from_dob')) ? age_from_dob($m['dob']) : null;
+            if ($dobAge === null && !empty($m['dob'])) {
+                try {
+                    $dobAge = (new \DateTime($m['dob']))->diff(new \DateTime('today'))->y;
+                } catch (\Throwable $e) {}
+            }
+            $calcAge = ($dobAge !== null) ? $dobAge : ($m['age'] !== null ? (int)$m['age'] : null);
+
+            $m['age'] = $calcAge;
+            $m['is_student'] = (int)($m['is_student'] ?? 0);
+            $m['is_disabled'] = (int)($m['is_disabled'] ?? 0);
+
+            $rel = strtolower((string)($m['relation'] ?? ''));
+            $isChild = in_array($rel, ['son', 'daughter', 'child'], true)
+                       || ($calcAge !== null && $calcAge < 18);
+            if ($isChild) {
+                $children[] = $m;
+            }
+        }
+        $profile['_children'] = $children;
+        $profile['members']   = $memberRows;
+
         // ---- age falls back to the date of birth ---------------------
         if (empty($profile['age']) && !empty($beneficiary['dob'])) {
-            $profile['age'] = age_from_dob($beneficiary['dob']);
+            $dobAge = function_exists('age_from_dob') ? age_from_dob($beneficiary['dob']) : null;
+            if ($dobAge === null) {
+                try {
+                    $dobAge = (new \DateTime($beneficiary['dob']))->diff(new \DateTime('today'))->y;
+                } catch (\Throwable $e) {}
+            }
+            $profile['age'] = $dobAge;
         }
 
         return $this->applyDerived($profile);
     }
 
     /**
-     * Compute the attributes whose source is 'derived'.  Keeping these in
-     * one place means a scheme rule can use, say, senior_citizen without a
-     * field worker having to answer it.
+     * Compute the attributes whose source is 'derived'. Keeping these in
+     * one place means a scheme rule can use derived facts without separate inputs.
      */
     public function applyDerived(array $profile): array
     {
@@ -150,6 +199,9 @@ class EligibilityEngine
             $profile['has_disability'] = (strtoupper((string)$profile['disability_status']) !== 'NONE') ? 1 : 0;
         } elseif (isset($profile['disability_percent'])) {
             $profile['has_disability'] = ((float)$profile['disability_percent'] >= 40) ? 1 : 0;
+        }
+        if (isset($profile['doc_disability_card']) && $profile['doc_disability_card'] !== '' && $this->toBool($profile['doc_disability_card'])) {
+            $profile['has_disability'] = 1;
         }
 
         // Farmer
@@ -169,33 +221,232 @@ class EligibilityEngine
                 || in_array($religion, ['MUSLIM', 'CHRISTIAN', 'SIKH', 'BUDDHIST', 'JAIN', 'PARSI'], true)) ? 1 : 0;
         }
 
-        // Ration card
-        if (isset($profile['ration_card_type'])) {
-            $card = strtoupper((string)$profile['ration_card_type']);
-            $profile['has_ration_card'] = ($card !== '' && $card !== 'NONE') ? 1 : 0;
+        // Ration card & BPL derivation from doc_ration_aay / doc_ration_phh
+        $docRationAay = $profile['doc_ration_aay'] ?? '';
+        $docRationPhh = $profile['doc_ration_phh'] ?? '';
+        $isAay = $docRationAay !== '' && $this->toBool($docRationAay);
+        $isPhh = $docRationPhh !== '' && $this->toBool($docRationPhh);
+        $rationType = trim((string)($profile['ration_card_type'] ?? ''));
+        if ($isAay || $isPhh || ($rationType !== '' && strtoupper($rationType) !== 'NONE')) {
+            $profile['has_ration_card'] = 1;
+            $profile['bpl_status'] = 'Yes';
+            if ($rationType === '') {
+                $profile['ration_card_type'] = $isAay ? 'AAY' : 'PHH';
+            }
+        } elseif (isset($profile['has_ration_card']) && $profile['has_ration_card'] !== '') {
+            $profile['has_ration_card'] = $this->toBool($profile['has_ration_card']) ? 1 : 0;
+        } elseif (strtoupper($rationType) === 'NONE') {
+            $profile['has_ration_card'] = 0;
         }
 
-        // Transgender - gender 'Other' is the only signal the register carries
+        // Aadhaar, Bank Account & Certificate derivations
+        if (!isset($profile['has_aadhaar']) || $profile['has_aadhaar'] === '') {
+            if (
+                !empty($profile['aadhaar_number'])
+                || !empty($profile['aadhaar_last4'])
+                || (isset($profile['doc_aadhaar']) && $profile['doc_aadhaar'] !== '' && $this->toBool($profile['doc_aadhaar']))
+                || (isset($profile['doc_aadhaar_card']) && $profile['doc_aadhaar_card'] !== '' && $this->toBool($profile['doc_aadhaar_card']))
+                || (isset($profile['phone_aadhaar_linked']) && $profile['phone_aadhaar_linked'] !== '' && $this->toBool($profile['phone_aadhaar_linked']))
+            ) {
+                $profile['has_aadhaar'] = 1;
+            } elseif (isset($profile['doc_aadhaar']) && $profile['doc_aadhaar'] !== '' && !$this->toBool($profile['doc_aadhaar'])) {
+                $profile['has_aadhaar'] = 0;
+            }
+        } else {
+            $profile['has_aadhaar'] = $this->toBool($profile['has_aadhaar']) ? 1 : 0;
+        }
+
+        if (isset($profile['has_bank_account']) && $profile['has_bank_account'] !== '') {
+            $profile['has_bank_account'] = $this->toBool($profile['has_bank_account']) ? 1 : 0;
+        }
+
+        if ((!isset($profile['has_income_certificate']) || $profile['has_income_certificate'] === '')
+            && isset($profile['doc_income']) && $profile['doc_income'] !== '' && $this->toBool($profile['doc_income'])) {
+            $profile['has_income_certificate'] = 1;
+        }
+
+        if ((!isset($profile['has_caste_certificate']) || $profile['has_caste_certificate'] === '')
+            && isset($profile['doc_caste']) && $profile['doc_caste'] !== '' && $this->toBool($profile['doc_caste'])) {
+            $profile['has_caste_certificate'] = 1;
+        }
+
+        // Earning status -> Annual income fallback
+        $earningStatus = strtoupper(trim((string)($profile['earning_status'] ?? '')));
+        if (in_array($earningStatus, ['NO', 'UNEMPLOYED'], true)
+            && (!isset($profile['annual_income']) || $profile['annual_income'] === '')) {
+            $profile['annual_income'] = 0;
+        }
+
+        // Transgender
         if (isset($profile['gender'])) {
             $profile['is_transgender'] = (strtolower((string)$profile['gender']) === 'other') ? 1 : 0;
+        }
+
+        // Residence state list
+        $resStates = array_values(array_unique(array_filter([
+            $profile['state_id'] ?? null,
+            $profile['current_state_id'] ?? null
+        ])));
+        $profile['residence_state_id'] = $resStates;
+
+        // Total children derivation
+        // Derive total_children from girl_child_count + boy_child_count only when both source counts are known,
+        // unless a verified total is explicitly supplied. Do not overwrite an explicitly recorded count.
+        if (isset($profile['total_children']) && $profile['total_children'] !== '') {
+            $profile['total_children'] = (int)$profile['total_children'];
+        } elseif (array_key_exists('girl_child_count', $profile) && $profile['girl_child_count'] !== null && $profile['girl_child_count'] !== ''
+               && array_key_exists('boy_child_count', $profile) && $profile['boy_child_count'] !== null && $profile['boy_child_count'] !== '') {
+            $profile['total_children'] = (int)$profile['girl_child_count'] + (int)$profile['boy_child_count'];
+        }
+
+        // Check discrepancy between household counts and individual child roster
+        $hasGirlCount  = array_key_exists('girl_child_count', $profile) && $profile['girl_child_count'] !== null && $profile['girl_child_count'] !== '';
+        $hasBoyCount   = array_key_exists('boy_child_count', $profile) && $profile['boy_child_count'] !== null && $profile['boy_child_count'] !== '';
+        $hasTotalCount = array_key_exists('total_children', $profile) && $profile['total_children'] !== null && $profile['total_children'] !== '';
+        $childList     = $profile['_children'] ?? [];
+
+        if ($hasTotalCount || $hasGirlCount || $hasBoyCount) {
+            $rosterTotal = count($childList);
+            $rosterGirls = count(array_filter($childList, fn($c) => strtolower((string)($c['gender'] ?? '')) === 'female'));
+            $rosterBoys  = count(array_filter($childList, fn($c) => strtolower((string)($c['gender'] ?? '')) === 'male'));
+            $discrepancy = false;
+            $details = [];
+
+            if ($hasTotalCount && (int)$profile['total_children'] !== $rosterTotal) {
+                $discrepancy = true;
+                $details[] = "Recorded total children (" . (int)$profile['total_children'] . ") differs from roster profiles ($rosterTotal)";
+            }
+            if ($hasGirlCount && (int)$profile['girl_child_count'] !== $rosterGirls) {
+                $discrepancy = true;
+                $details[] = "Recorded girl children (" . (int)$profile['girl_child_count'] . ") differs from roster girls ($rosterGirls)";
+            }
+            if ($hasBoyCount && (int)$profile['boy_child_count'] !== $rosterBoys) {
+                $discrepancy = true;
+                $details[] = "Recorded boy children (" . (int)$profile['boy_child_count'] . ") differs from roster boys ($rosterBoys)";
+            }
+
+            $profile['_child_discrepancy'] = $discrepancy;
+            $profile['_child_discrepancy_details'] = $details;
         }
 
         return $profile;
     }
 
     // =================================================================
-    // EVALUATION
+    // DOCUMENT & CHILD SCOPE CLASSIFICATION
     // =================================================================
 
     /**
-     * Evaluate one scheme against a profile.
-     *
-     * @return array {
-     *   scheme_id, match_percent, eligibility_status,
-     *   rules_total, rules_passed, rules_failed, rules_unknown,
-     *   passed_reasons[], failed_reasons[], unknown_reasons[],
-     *   reason_text
-     * }
+     * Check if an attribute is a Document or Verification attribute (Tier 2).
+     */
+    public function isDocumentAttribute(string $key): bool
+    {
+        $attr = $this->attributes[$key] ?? null;
+        if ($attr && strtolower((string)($attr['group_label'] ?? '')) === 'documents') {
+            return true;
+        }
+        $lower = strtolower($key);
+        if (str_starts_with($lower, 'doc_') || str_starts_with($lower, 'has_doc_')) {
+            return true;
+        }
+        if (str_contains($lower, 'certificate') || str_contains($lower, '_cert')) {
+            return true;
+        }
+        if (in_array($lower, [
+            'has_aadhaar',
+            'has_bank_account',
+            'bank_aadhaar_linked',
+            'phone_aadhaar_linked',
+            'has_ration_card',
+            'address_verification_status',
+            'aadhaar_address_verification_status',
+            'address_proof',
+        ], true)) {
+            return true;
+        }
+        return false;
+    }
+
+    /**
+     * Clean document label using existing attribute labels where possible.
+     */
+    public function cleanDocumentLabel(string $attributeKey): string
+    {
+        static $known = [
+            'has_aadhaar'                         => 'Aadhaar Card',
+            'doc_aadhaar'                         => 'Aadhaar Card',
+            'doc_pan'                             => 'PAN Card',
+            'doc_voter_id'                        => 'Voter ID (EPIC)',
+            'doc_birth_certificate'               => 'Birth Certificate',
+            'doc_death_certificate'               => 'Death Certificate',
+            'doc_ration_aay'                      => 'Ration Card',
+            'doc_ration_phh'                      => 'Ration Card',
+            'has_ration_card'                     => 'Ration Card',
+            'doc_disability_card'                 => 'Disability Certificate / UDID',
+            'has_income_certificate'              => 'Income Certificate',
+            'has_caste_certificate'               => 'Caste Certificate',
+            'has_disability_certificate'          => 'Disability Certificate / UDID',
+            'has_bank_account'                    => 'Bank Account',
+            'bank_aadhaar_linked'                 => 'Aadhaar-linked Bank Account',
+            'phone_aadhaar_linked'                => 'Phone Linked to Aadhaar',
+            'has_eshram'                          => 'e-Shram Card',
+            'has_job_card'                        => 'MGNREGA Job Card',
+            'has_abha'                            => 'ABHA (Health ID)',
+            'address_verification_status'         => 'Address Proof / Verification',
+            'aadhaar_address_verification_status' => 'Aadhaar Address Verification',
+            'address_proof'                       => 'Address Proof',
+            'doc_domicile_certificate'            => 'Domicile Certificate',
+            'has_domicile_certificate'            => 'Domicile Certificate',
+        ];
+
+        if (isset($known[$attributeKey])) {
+            return $known[$attributeKey];
+        }
+
+        $label = $this->attributeLabel($attributeKey);
+        if (str_starts_with($label, 'Holds ')) {
+            $label = substr($label, 6);
+        }
+        if (str_ends_with($label, ' Available')) {
+            $label = substr($label, 0, -10);
+        }
+        return trim($label);
+    }
+
+    /**
+     * Check if an attribute is scoped to an individual child/member.
+     */
+    public function isChildAttribute(string $key): bool
+    {
+        $lower = strtolower($key);
+        return str_starts_with($lower, 'child_')
+            || in_array($lower, ['child_gender', 'child_age', 'child_is_student', 'child_education_level', 'child_is_disabled'], true);
+    }
+
+    /**
+     * Check if a scheme contains rules that apply to individual children.
+     */
+    public function isChildScopedScheme(array $rules): bool
+    {
+        foreach ($rules as $r) {
+            $attr = $r['attribute_key'] ?? '';
+            if ($this->isChildAttribute($attr)) {
+                return true;
+            }
+            if (isset($r['rule_scope']) && in_array(strtolower((string)$r['rule_scope']), ['member', 'child'], true)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // =================================================================
+    // EVALUATION ENGINE
+    // =================================================================
+
+    /**
+     * Evaluate one scheme against a profile using Model 1: Deterministic Two-Tier Matching.
+     * Supports both Household-level schemes and Individual-child-level schemes.
      */
     public function evaluateScheme(array $profile, int $schemeId, ?array $rules = null): array
     {
@@ -203,25 +454,149 @@ class EligibilityEngine
             $rules = $this->rulesFor($schemeId);
         }
 
-        // A scheme with no rules configured cannot be judged - say so
-        // rather than pretending everyone qualifies.
         if ($rules === []) {
             return [
-                'scheme_id'          => $schemeId,
-                'match_percent'      => 0.0,
-                'eligibility_status' => self::VERIFY,
-                'rules_total'        => 0,
-                'rules_passed'       => 0,
-                'rules_failed'       => 0,
-                'rules_unknown'      => 0,
-                'passed_reasons'     => [],
-                'failed_reasons'     => [],
-                'unknown_reasons'    => [],
-                'reason_text'        => 'No eligibility rules have been configured for this scheme yet, so eligibility must be confirmed manually.',
+                'scheme_id'                  => $schemeId,
+                'match_percent'              => 0.0,
+                'eligibility_status'         => self::VERIFY,
+                'member_id'                  => 0,
+                'member_name'                => null,
+                'is_child_specific'          => false,
+                'missing_documents'          => [],
+                'available_documents'        => [],
+                'missing_doc_count'          => 0,
+                'passed'                     => [],
+                'failed'                     => [],
+                'unknown'                    => [],
+                'qualification_failed'       => false,
+                'qualification_unknown'      => true,
+                'qualification_count'        => 0,
+                'passed_qualification_count' => 0,
+                'rules_total'                => 0,
+                'rules_passed'               => 0,
+                'rules_failed'               => 0,
+                'rules_unknown'              => 0,
+                'passed_reasons'             => [],
+                'failed_reasons'             => [],
+                'unknown_reasons'            => [],
+                'reason_text'                => 'No eligibility rules have been configured for this scheme yet, so eligibility must be confirmed manually.',
             ];
         }
 
-        // Group the rules; groups are alternative qualifying routes.
+        // If scheme is scoped to individual children, evaluate child context
+        if ($this->isChildScopedScheme($rules)) {
+            $childOutcomes = $this->evaluateSchemeForChildren($profile, $schemeId, $rules);
+            // Return the first/best qualifying outcome for single evaluation calls
+            return $childOutcomes[0] ?? $this->evaluateSchemeSingle($profile, $schemeId, $rules);
+        }
+
+        $outcome = $this->evaluateSchemeSingle($profile, $schemeId, $rules);
+        $outcome['member_id'] = 0;
+        $outcome['member_name'] = null;
+        $outcome['is_child_specific'] = false;
+        return $outcome;
+    }
+
+    /**
+     * Evaluate an individual-child-level scheme for all children in the household.
+     * Returns an array of child outcomes (one per qualifying child, or best outcome if none qualify).
+     */
+    public function evaluateSchemeForChildren(array $profile, int $schemeId, array $rules): array
+    {
+        $children = $profile['_children'] ?? [];
+
+        if ($children === []) {
+            $hasChildren = $profile['has_children'] ?? null;
+            $status = ($hasChildren === 0 || $hasChildren === 'No' || $hasChildren === false) ? self::NOT : self::VERIFY;
+            return [[
+                'scheme_id'                  => $schemeId,
+                'match_percent'              => 0.0,
+                'eligibility_status'         => $status,
+                'member_id'                  => 0,
+                'member_name'                => null,
+                'is_child_specific'          => true,
+                'missing_documents'          => [],
+                'available_documents'        => [],
+                'missing_doc_count'          => 0,
+                'passed'                     => [],
+                'failed'                     => [],
+                'unknown'                    => [],
+                'qualification_failed'       => $status === self::NOT,
+                'qualification_unknown'      => $status === self::VERIFY,
+                'qualification_count'        => 0,
+                'passed_qualification_count' => 0,
+                'rules_total'                => count($rules),
+                'rules_passed'               => 0,
+                'rules_failed'               => $status === self::NOT ? count($rules) : 0,
+                'rules_unknown'              => $status === self::VERIFY ? count($rules) : 0,
+                'passed_reasons'             => [],
+                'failed_reasons'             => [],
+                'unknown_reasons'            => [],
+                'reason_text'                => $status === self::NOT
+                    ? 'Not eligible because no children are recorded for this beneficiary.'
+                    : 'Child eligibility could not be verified because child records are not yet complete.',
+            ]];
+        }
+
+        $allOutcomes = [];
+        $qualifying = [];
+
+        foreach ($children as $child) {
+            $childProfile = $profile;
+            $childProfile['child_id']              = (int)$child['id'];
+            $childProfile['child_name']            = $child['name'];
+            $dobAge = (!empty($child['dob']) && function_exists('age_from_dob')) ? age_from_dob($child['dob']) : null;
+            if ($dobAge === null && !empty($child['dob'])) {
+                try {
+                    $dobAge = (new \DateTime($child['dob']))->diff(new \DateTime('today'))->y;
+                } catch (\Throwable $e) {}
+            }
+            $calcAge = ($dobAge !== null) ? $dobAge : (isset($child['age']) && $child['age'] !== null && $child['age'] !== '' ? (int)$child['age'] : null);
+
+            $childProfile['child_gender']          = $child['gender'] ?? null;
+            $childProfile['child_age']             = $calcAge;
+            $childProfile['child_is_student']      = (int)($child['is_student'] ?? 0);
+            $childProfile['child_education_level'] = $child['education_level'] ?? null;
+            $childProfile['child_is_disabled']     = (int)($child['is_disabled'] ?? 0);
+
+            // Also map general gender/age in child context
+            $childProfile['gender']                = $child['gender'];
+            $childProfile['age']                   = $calcAge;
+
+            $outcome = $this->evaluateSchemeSingle($childProfile, $schemeId, $rules);
+            $outcome['member_id']         = (int)$child['id'];
+            $outcome['member_name']       = $child['name'];
+            $outcome['is_child_specific'] = true;
+
+            // Prefix reason with child name for clarity
+            if (!empty($outcome['reason_text'])) {
+                $outcome['reason_text'] = "[Child: {$child['name']}] " . $outcome['reason_text'];
+            }
+
+            $allOutcomes[] = $outcome;
+            if ($outcome['eligibility_status'] === self::ELIGIBLE || $outcome['eligibility_status'] === self::POTENTIAL) {
+                $qualifying[] = $outcome;
+            }
+        }
+
+        if ($qualifying !== []) {
+            return $qualifying;
+        }
+
+        $best = null;
+        foreach ($allOutcomes as $cand) {
+            if ($best === null || $this->isBetter($cand, $best)) {
+                $best = $cand;
+            }
+        }
+        return [$best];
+    }
+
+    /**
+     * Evaluate a scheme against a single profile (household or child profile).
+     */
+    public function evaluateSchemeSingle(array $profile, int $schemeId, array $rules): array
+    {
         $groups = [];
         foreach ($rules as $rule) {
             $groups[(int)$rule['rule_group']][] = $rule;
@@ -238,36 +613,78 @@ class EligibilityEngine
         }
 
         $status  = $this->grade($best);
-        $percent = round($best['percent'], 2);
+        $percent = (float)$best['percent'];
 
         return [
-            'scheme_id'          => $schemeId,
-            'match_percent'      => $percent,
-            'eligibility_status' => $status,
-            'rules_total'        => count($best['passed']) + count($best['failed']) + count($best['unknown']),
-            'rules_passed'       => count($best['passed']),
-            'rules_failed'       => count($best['failed']),
-            'rules_unknown'      => count($best['unknown']),
-            'passed_reasons'     => $best['passed'],
-            'failed_reasons'     => $best['failed'],
-            'unknown_reasons'    => $best['unknown'],
-            'reason_text'        => $this->explain($status, $best),
+            'scheme_id'                  => $schemeId,
+            'match_percent'              => $percent,
+            'eligibility_status'         => $status,
+            'missing_documents'          => $best['missing_documents'],
+            'available_documents'        => $best['available_documents'],
+            'missing_doc_count'          => count($best['missing_documents']),
+            'passed'                     => $best['passed'],
+            'failed'                     => $best['failed'],
+            'unknown'                    => $best['unknown'],
+            'qualification_failed'       => (bool)$best['qualification_failed'],
+            'qualification_unknown'      => (bool)$best['qualification_unknown'],
+            'qualification_count'        => (int)$best['qualification_count'],
+            'passed_qualification_count' => (int)$best['passed_qualification_count'],
+            'rules_total'                => count($best['passed']) + count($best['failed']) + count($best['unknown']),
+            'rules_passed'               => count($best['passed']),
+            'rules_failed'               => count($best['failed']),
+            'rules_unknown'              => count($best['unknown']),
+            'passed_reasons'             => $best['passed'],
+            'failed_reasons'             => $best['failed'],
+            'unknown_reasons'            => $best['unknown'],
+            'reason_text'                => $this->explain($status, $best),
         ];
     }
 
-    /** Evaluate the AND-ed rules of one group. */
+    /**
+     * Evaluate the rules of one group using Model 1: Deterministic Two-Tier Matching.
+     *
+     * Tier 1 (Qualification Gate):
+     * - Every qualification condition must pass.
+     * - If any qualification fails -> Not Eligible, 0% match.
+     * - If any qualification is unknown -> Needs Verification, 0% match.
+     * - Document requirements do not cause Tier 1 disqualification.
+     *
+     * Tier 2 (Document Gate):
+     * - Evaluated only after all qualifications pass.
+     * - If all required documents are available -> Eligible, 100% match.
+     * - If required documents are missing -> Potentially Eligible, 100% match.
+     */
+    /**
+     * Evaluate the rules of one group using Model 1: Deterministic Two-Tier Matching.
+     *
+     * TIER 1 — QUALIFICATION GATE:
+     * - Evaluate all applicable intrinsic qualification conditions.
+     * - If any mandatory qualification condition fails -> Not Eligible (0.0%).
+     * - If any mandatory/required qualification attribute is missing or unknown -> Needs Verification (0.0%).
+     * - Do not use rule weights to calculate qualification percentages.
+     * - Do not reduce eligibility percentage when a soft rule fails.
+     *
+     * TIER 2 — DOCUMENT AND VERIFICATION GATE:
+     * Only executed after all required qualification conditions pass (Tier 1 Gate passed).
+     * - If required documents are missing or required address verification is pending -> Potentially Eligible (100.0%).
+     * - If all required documents and verification conditions are satisfied -> Eligible (100.0%).
+     */
     private function evaluateGroup(array $profile, array $rules): array
     {
-        $passed = $failed = $unknown = [];
-        $totalWeight = 0;
-        $passedWeight = 0;
-        $mandatoryFailed = false;
+        $passed = [];
+        $failed = [];
+        $unknown = [];
         $mandatoryCount = 0;
+        $qualificationCount = 0;
+        $passedQualificationCount = 0;
+        $qualificationFailed = false;
+        $qualificationUnknown = false;
+        $missingDocs = [];
+        $availableDocs = [];
 
         foreach ($rules as $rule) {
-            $weight = max(1, (int)$rule['weight']);
-            $totalWeight += $weight;
-            if ((int)$rule['is_mandatory'] === 1) {
+            $isMandatory = (int)($rule['is_mandatory'] ?? 0) === 1;
+            if ($isMandatory) {
                 $mandatoryCount++;
             }
 
@@ -275,102 +692,188 @@ class EligibilityEngine
             $value = $profile[$key] ?? null;
             $label = $this->attributeLabel($key);
             $expected = $this->describeExpectation($rule);
+            $isDoc = $this->isDocumentAttribute($key);
 
-            // is_set / not_set are the only operators that can judge absence.
-            if (!in_array($rule['operator'], ['is_set', 'not_set'], true)
-                && ($value === null || $value === '')) {
-                $unknown[] = [
-                    'attribute' => $key,
-                    'label'     => $label,
-                    'expected'  => $expected,
-                    'message'   => $label . ' has not been recorded for this beneficiary',
-                    'rule'      => $rule['description'],
-                    'mandatory' => (int)$rule['is_mandatory'] === 1,
-                ];
-                continue;
-            }
+            if ($isDoc) {
+                $docName = $this->cleanDocumentLabel($key);
 
-            if ($this->test($value, $rule)) {
-                $passedWeight += $weight;
-                $passed[] = [
-                    'attribute' => $key,
-                    'label'     => $label,
-                    'actual'    => $this->displayValue($key, $value),
-                    'expected'  => $expected,
-                    'message'   => $label . ' is ' . $this->displayValue($key, $value),
-                    'rule'      => $rule['description'],
-                ];
+                if (!in_array($rule['operator'], ['is_set', 'not_set'], true)
+                    && ($value === null || $value === '')) {
+                    $missingDocs[] = $docName;
+                    $unknown[] = [
+                        'attribute'   => $key,
+                        'label'       => $label,
+                        'expected'    => $expected,
+                        'message'     => $label . ' has not been recorded for this beneficiary',
+                        'rule'        => $rule['description'],
+                        'mandatory'   => $isMandatory,
+                        'is_document' => true,
+                    ];
+                    continue;
+                }
+
+                if ($this->test($value, $rule)) {
+                    $availableDocs[] = $docName;
+                    $passed[] = [
+                        'attribute'   => $key,
+                        'label'       => $label,
+                        'actual'      => $this->displayValue($key, $value),
+                        'expected'    => $expected,
+                        'message'     => $label . ' is ' . $this->displayValue($key, $value),
+                        'rule'        => $rule['description'],
+                        'is_document' => true,
+                    ];
+                } else {
+                    $missingDocs[] = $docName;
+                    $failed[] = [
+                        'attribute'   => $key,
+                        'label'       => $label,
+                        'actual'      => $this->displayValue($key, $value),
+                        'expected'    => $expected,
+                        'message'     => $label . ' is ' . $this->displayValue($key, $value) . ', but the scheme requires ' . $expected,
+                        'rule'        => $rule['description'],
+                        'mandatory'   => $isMandatory,
+                        'is_document' => true,
+                    ];
+                }
             } else {
-                $failed[] = [
-                    'attribute' => $key,
-                    'label'     => $label,
-                    'actual'    => $this->displayValue($key, $value),
-                    'expected'  => $expected,
-                    'message'   => $label . ' is ' . $this->displayValue($key, $value) . ', but the scheme requires ' . $expected,
-                    'rule'      => $rule['description'],
-                    'mandatory' => (int)$rule['is_mandatory'] === 1,
-                ];
-                if ((int)$rule['is_mandatory'] === 1) {
-                    $mandatoryFailed = true;
+                // Tier 1: Intrinsic Qualification Rule
+                $qualificationCount++;
+
+                if (!in_array($rule['operator'], ['is_set', 'not_set'], true)
+                    && ($value === null || $value === '')) {
+                    $qualificationUnknown = true;
+                    $unknown[] = [
+                        'attribute'   => $key,
+                        'label'       => $label,
+                        'expected'    => $expected,
+                        'message'     => $label . ' has not been recorded for this beneficiary',
+                        'rule'        => $rule['description'],
+                        'mandatory'   => $isMandatory,
+                        'is_document' => false,
+                    ];
+                    continue;
+                }
+
+                if ($this->test($value, $rule)) {
+                    $passedQualificationCount++;
+                    $passed[] = [
+                        'attribute'   => $key,
+                        'label'       => $label,
+                        'actual'      => $this->displayValue($key, $value),
+                        'expected'    => $expected,
+                        'message'     => $label . ' is ' . $this->displayValue($key, $value),
+                        'rule'        => $rule['description'],
+                        'is_document' => false,
+                    ];
+                } else {
+                    $qualificationFailed = true;
+                    $failed[] = [
+                        'attribute'   => $key,
+                        'label'       => $label,
+                        'actual'      => $this->displayValue($key, $value),
+                        'expected'    => $expected,
+                        'message'     => $label . ' is ' . $this->displayValue($key, $value) . ', but the scheme requires ' . $expected,
+                        'rule'        => $rule['description'],
+                        'mandatory'   => $isMandatory,
+                        'is_document' => false,
+                    ];
                 }
             }
         }
 
+        // Clean & deduplicate documents
+        $missingDocs = array_values(array_unique(array_filter($missingDocs)));
+        $availableDocs = array_values(array_unique(array_filter($availableDocs)));
+        $availableDocs = array_values(array_diff($availableDocs, $missingDocs));
+
+        // Deterministic Two-Tier Grading: Canonical Model 1
+        if ($qualificationFailed) {
+            $status  = self::NOT;
+            $percent = 0.0;
+        } elseif ($qualificationUnknown) {
+            $status  = self::VERIFY;
+            $percent = 0.0;
+        } else {
+            // Tier 1 Qualification Gate Passed (100%)!
+            $percent = 100.0;
+            if (count($missingDocs) > 0) {
+                // Tier 2: Required documents or address verification pending
+                $status = self::POTENTIAL;
+            } else {
+                // Tier 2: All qualifications and document/verification requirements satisfied
+                $status = self::ELIGIBLE;
+            }
+        }
+
         return [
-            'passed'           => $passed,
-            'failed'           => $failed,
-            'unknown'          => $unknown,
-            'percent'          => $totalWeight > 0 ? ($passedWeight / $totalWeight) * 100 : 0.0,
-            'mandatory_failed' => $mandatoryFailed,
-            'rule_count'       => count($rules),
-            'mandatory_count'  => $mandatoryCount,
+            'passed'                     => $passed,
+            'failed'                     => $failed,
+            'unknown'                    => $unknown,
+            'percent'                    => $percent,
+            'status'                     => $status,
+            'qualification_failed'       => $qualificationFailed,
+            'qualification_unknown'      => $qualificationUnknown,
+            'qualification_count'        => $qualificationCount,
+            'passed_qualification_count' => $passedQualificationCount,
+            'missing_documents'          => $missingDocs,
+            'available_documents'        => $availableDocs,
+            'missing_doc_count'          => count($missingDocs),
+            'rule_count'                 => count($rules),
+            'mandatory_count'            => $mandatoryCount,
+            'mandatory_failed'           => $qualificationFailed,
         ];
     }
 
-    /** Prefer a group with no mandatory failure, then the higher score. */
+    /**
+     * Prefer a group with higher eligibility status, fewer missing documents,
+     * higher match percentage, or fewer unknowns.
+     */
     private function isBetter(array $candidate, array $current): bool
     {
-        if ($candidate['mandatory_failed'] !== $current['mandatory_failed']) {
-            return !$candidate['mandatory_failed'];
+        $order = [
+            self::ELIGIBLE  => 0,
+            self::POTENTIAL => 1,
+            self::VERIFY    => 2,
+            self::NOT       => 3,
+        ];
+
+        $rankC = $order[$candidate['status'] ?? self::VERIFY] ?? 99;
+        $rankCurrent = $order[$current['status'] ?? self::VERIFY] ?? 99;
+
+        if ($rankC !== $rankCurrent) {
+            return $rankC < $rankCurrent;
         }
-        if (abs($candidate['percent'] - $current['percent']) > 0.001) {
-            return $candidate['percent'] > $current['percent'];
+
+        if (($candidate['status'] ?? '') === self::POTENTIAL) {
+            $countC = count($candidate['missing_documents'] ?? []);
+            $countCurrent = count($current['missing_documents'] ?? []);
+            if ($countC !== $countCurrent) {
+                return $countC < $countCurrent;
+            }
         }
-        // Tie-break on fewer unknowns, so the clearer answer wins.
-        return count($candidate['unknown']) < count($current['unknown']);
+
+        if (abs((float)($candidate['percent'] ?? 0) - (float)($current['percent'] ?? 0)) > 0.001) {
+            return (float)($candidate['percent'] ?? 0) > (float)($current['percent'] ?? 0);
+        }
+
+        return count($candidate['unknown'] ?? []) < count($current['unknown'] ?? []);
     }
 
-    private function grade(array $outcome): string
+    public function grade(array $outcome): string
     {
-        if ($outcome['mandatory_failed']) {
-            return self::NOT;
-        }
-        $percent    = $outcome['percent'];
-        $hasUnknown = count($outcome['unknown']) > 0;
-
-        // Evidence sufficiency: a scheme described by a single soft rule can
-        // reach 100% on very little information. Grading that as "Eligible"
-        // would overstate what the data supports, so the top grade also
-        // requires either a mandatory condition or a few corroborating rules.
-        $wellEvidenced = $outcome['mandatory_count'] > 0 || $outcome['rule_count'] >= 3;
-
-        if (!$hasUnknown && $percent >= $this->eligibleThreshold && $wellEvidenced) {
-            return self::ELIGIBLE;
-        }
-        if ($percent >= $this->potentialThreshold) {
-            return self::POTENTIAL;
-        }
-        return self::VERIFY;
+        return $outcome['status'] ?? self::VERIFY;
     }
 
     /**
-     * Single comparison.  Enum codes compare case-insensitively, numbers
+     * Single comparison. Enum codes compare case-insensitively, numbers
      * numerically, booleans after normalisation.
      */
     private function test($value, array $rule): bool
     {
         $operator = $rule['operator'];
-        $type     = $this->attributes[$rule['attribute_key']]['data_type'] ?? 'string';
+        $attrKey  = $rule['attribute_key'];
+        $type     = $this->attributes[$attrKey]['data_type'] ?? 'string';
 
         $v1 = $rule['value1'];
         $v2 = $rule['value2'];
@@ -382,6 +885,18 @@ class EligibilityEngine
                 return $value !== null && $value !== '';
             case 'not_set':
                 return $value === null || $value === '';
+        }
+
+        // Special handling for residence_state_id (array of states)
+        if ($attrKey === 'residence_state_id' && is_array($value)) {
+            $stateArray = array_map('intval', $value);
+            return match ($operator) {
+                'eq'      => in_array((int)$v1, $stateArray, true),
+                'neq'     => !in_array((int)$v1, $stateArray, true),
+                'any_of'  => array_intersect($stateArray, array_map('intval', $list)) !== [],
+                'not_in'  => array_intersect($stateArray, array_map('intval', $list)) === [],
+                default   => in_array((int)$v1, $stateArray, true),
+            };
         }
 
         if (in_array($type, ['int', 'decimal'], true)) {
@@ -427,9 +942,6 @@ class EligibilityEngine
             };
         }
 
-        // A 'set' attribute holds several answers at once (vulnerability
-        // groups). It is compared as a set: "equal to" means the set contains
-        // that value, and "any of" means the two overlap.
         if ($type === 'set') {
             $lower   = fn($x) => mb_strtolower(trim((string)$x));
             $members = array_values(array_filter(
@@ -457,8 +969,6 @@ class EligibilityEngine
             'contains' => $v1 !== null && $v1 !== '' && str_contains($actual, $lower($v1)),
             'any_of'   => in_array($actual, array_map($lower, $list), true),
             'not_in'   => !in_array($actual, array_map($lower, $list), true),
-            // Ordered enums (education level, ration card, farmer category)
-            // compare through the numeric_value on lookup_options.
             'gt', 'gte', 'lt', 'lte', 'between' => $this->compareOrdinal($actual, $rule, $operator),
             default    => false,
         };
@@ -503,11 +1013,8 @@ class EligibilityEngine
     // =================================================================
 
     /**
-     * Evaluate every scheme applicable to the beneficiary's State.
-     *
-     * @param bool $includeNotEligible keep negative results so the profile
-     *                                 screen can explain why a scheme does
-     *                                 not apply
+     * Evaluate every scheme applicable to the beneficiary's State(s) and National schemes.
+     * Supports both permanent domicile and current residence.
      */
     public function matchBeneficiary(int $beneficiaryId, bool $includeNotEligible = true): array
     {
@@ -517,45 +1024,101 @@ class EligibilityEngine
         }
 
         $stateId = isset($profile['state_id']) ? (int)$profile['state_id'] : null;
-        $schemes = $this->applicableSchemes($stateId);
+        $currStateId = isset($profile['current_state_id']) ? (int)$profile['current_state_id'] : null;
+
+        $schemes = $this->applicableSchemes($stateId, $currStateId);
         $rulesByScheme = $this->rulesForSchemes(array_column($schemes, 'id'));
 
         $results = [];
         foreach ($schemes as $scheme) {
             $schemeId = (int)$scheme['id'];
-            $outcome  = $this->evaluateScheme($profile, $schemeId, $rulesByScheme[$schemeId] ?? []);
+            $schemeRules = $rulesByScheme[$schemeId] ?? [];
 
-            if (!$includeNotEligible && $outcome['eligibility_status'] === self::NOT) {
-                continue;
+            if ($this->isChildScopedScheme($schemeRules)) {
+                $childOutcomes = $this->evaluateSchemeForChildren($profile, $schemeId, $schemeRules);
+                foreach ($childOutcomes as $outcome) {
+                    if (!$includeNotEligible && $outcome['eligibility_status'] === self::NOT) {
+                        continue;
+                    }
+                    $outcome = $this->enrichOutcome($outcome, $scheme, $beneficiaryId);
+                    $results[] = $outcome;
+                }
+            } else {
+                $outcome = $this->evaluateScheme($profile, $schemeId, $schemeRules);
+                if (!$includeNotEligible && $outcome['eligibility_status'] === self::NOT) {
+                    continue;
+                }
+                $outcome = $this->enrichOutcome($outcome, $scheme, $beneficiaryId);
+                $results[] = $outcome;
             }
-
-            $missing = $this->missingDocuments($beneficiaryId, $schemeId);
-            $outcome['missing_documents'] = $missing;
-            $outcome['missing_doc_count'] = count($missing);
-            $outcome['scheme_name']       = $scheme['name'];
-            $outcome['scheme_short_name'] = $scheme['short_name'];
-            $outcome['scheme_code']       = $scheme['scheme_code'];
-            $outcome['scheme_level']      = $scheme['scheme_level'];
-            $outcome['theme_name']        = $scheme['theme_name'];
-
-            $results[] = $outcome;
         }
 
+        // Scheme sorting:
+        // 1. Eligible, 2. Potentially Eligible (fewer missing docs first), 3. Needs Verification, 4. Not Eligible
+        // Ties: scheme priority first (NULL last), then scheme ID ascending, then member_id ascending.
         usort($results, function ($a, $b) {
-            $order = [self::ELIGIBLE => 0, self::POTENTIAL => 1, self::VERIFY => 2, self::NOT => 3];
-            $cmp = $order[$a['eligibility_status']] <=> $order[$b['eligibility_status']];
+            $order = [
+                self::ELIGIBLE  => 0,
+                self::POTENTIAL => 1,
+                self::VERIFY    => 2,
+                self::NOT       => 3,
+            ];
+            $cmp = ($order[$a['eligibility_status']] ?? 99) <=> ($order[$b['eligibility_status']] ?? 99);
             if ($cmp !== 0) {
                 return $cmp;
             }
-            return $b['match_percent'] <=> $a['match_percent'];
+
+            if ($a['eligibility_status'] === self::POTENTIAL) {
+                $countA = (int)($a['missing_doc_count'] ?? count($a['missing_documents'] ?? []));
+                $countB = (int)($b['missing_doc_count'] ?? count($b['missing_documents'] ?? []));
+                if ($countA !== $countB) {
+                    return $countA <=> $countB;
+                }
+            }
+
+            $pA = $a['priority_id'] ?? null;
+            $pB = $b['priority_id'] ?? null;
+            $hasPA = ($pA !== null && $pA !== '');
+            $hasPB = ($pB !== null && $pB !== '');
+            if ($hasPA !== $hasPB) {
+                return $hasPA ? -1 : 1;
+            }
+            if ($hasPA && (int)$pA !== (int)$pB) {
+                return (int)$pA <=> (int)$pB;
+            }
+
+            $idA = (int)($a['scheme_id'] ?? $a['id'] ?? 0);
+            $idB = (int)($b['scheme_id'] ?? $b['id'] ?? 0);
+            if ($idA !== $idB) {
+                return $idA <=> $idB;
+            }
+
+            $mA = (int)($a['member_id'] ?? 0);
+            $mB = (int)($b['member_id'] ?? 0);
+            return $mA <=> $mB;
         });
 
         return $results;
     }
 
     /**
+     * Enrich an evaluation outcome with scheme catalog metadata.
+     */
+    private function enrichOutcome(array $outcome, array $scheme, int $beneficiaryId): array
+    {
+        $outcome['scheme_name']       = $scheme['name'];
+        $outcome['scheme_short_name'] = $scheme['short_name'];
+        $outcome['scheme_code']       = $scheme['scheme_code'];
+        $outcome['scheme_level']      = $scheme['scheme_level'];
+        $outcome['theme_name']        = $scheme['theme_name'] ?? null;
+        $outcome['priority_id']       = $scheme['priority_id'] ?? null;
+
+        return $outcome;
+    }
+
+    /**
      * Run the match and store the outcome, then refresh the beneficiary's
-     * status stamps.  Returns the number of schemes recorded.
+     * status stamps. Returns the recorded outcome rows.
      */
     public function matchAndStore(int $beneficiaryId, bool $includeNotEligible = true): array
     {
@@ -563,9 +1126,7 @@ class EligibilityEngine
         $now     = date('Y-m-d H:i:s');
         $userId  = Auth::check() ? Auth::id() : null;
 
-        $this->db->transaction(function () use ($beneficiaryId, $results, $now, $userId) {
-            // Replace the previous result set wholesale: a stale row would
-            // otherwise keep showing an eligibility that no longer holds.
+        $saveOperation = function () use ($beneficiaryId, $results, $now, $userId) {
             $this->db->execute('DELETE FROM beneficiary_scheme_matches WHERE beneficiary_id = :id',
                 ['id' => $beneficiaryId]);
 
@@ -573,6 +1134,8 @@ class EligibilityEngine
                 $this->db->insert('beneficiary_scheme_matches', [
                     'beneficiary_id'     => $beneficiaryId,
                     'scheme_id'          => $r['scheme_id'],
+                    'member_id'          => (int)($r['member_id'] ?? 0),
+                    'member_name'        => $r['member_name'] ?? null,
                     'match_percent'      => $r['match_percent'],
                     'eligibility_status' => $r['eligibility_status'],
                     'rules_total'        => $r['rules_total'],
@@ -599,7 +1162,6 @@ class EligibilityEngine
 
             $update = ['last_matched_at' => $now];
             if ($eligible > 0) {
-                // Do not push a record backwards once it is further along.
                 $current = $this->db->scalar('SELECT record_status FROM beneficiaries WHERE id = :id',
                     ['id' => $beneficiaryId]);
                 if (in_array($current, ['Registered', 'Assessed'], true)) {
@@ -607,43 +1169,99 @@ class EligibilityEngine
                 }
             }
             $this->db->update('beneficiaries', $update, ['id' => $beneficiaryId]);
-        });
+        };
+
+        if ($this->db->pdo()->inTransaction()) {
+            $saveOperation();
+        } else {
+            $this->db->transaction($saveOperation);
+        }
 
         return $results;
     }
 
     /**
-     * Ad-hoc check used by "Find Eligible Schemes" before a beneficiary
-     * exists - the caller supplies the profile directly.
+     * Run a match simulation without storing it.
      */
     public function simulate(array $profile, ?int $stateId = null, int $limit = 50): array
     {
         $profile = $this->applyDerived($profile);
-        if ($stateId !== null) {
-            $profile['state_id'] = $stateId;
-        }
+        $stateId = $stateId ?: ($profile['state_id'] ?? null);
+        $currStateId = $profile['current_state_id'] ?? null;
 
-        $schemes = $this->applicableSchemes($stateId);
+        $schemes = $this->applicableSchemes($stateId, $currStateId);
         $rulesByScheme = $this->rulesForSchemes(array_column($schemes, 'id'));
 
         $results = [];
         foreach ($schemes as $scheme) {
             $schemeId = (int)$scheme['id'];
-            $outcome = $this->evaluateScheme($profile, $schemeId, $rulesByScheme[$schemeId] ?? []);
-            if ($outcome['eligibility_status'] === self::NOT) {
-                continue;
+            $schemeRules = $rulesByScheme[$schemeId] ?? [];
+
+            if ($this->isChildScopedScheme($schemeRules)) {
+                $childOutcomes = $this->evaluateSchemeForChildren($profile, $schemeId, $schemeRules);
+                foreach ($childOutcomes as $outcome) {
+                    $outcome['scheme_name']       = $scheme['name'];
+                    $outcome['scheme_short_name'] = $scheme['short_name'];
+                    $outcome['scheme_code']       = $scheme['scheme_code'];
+                    $outcome['scheme_level']      = $scheme['scheme_level'];
+                    $outcome['theme_name']        = $scheme['theme_name'] ?? null;
+                    $outcome['priority_id']       = $scheme['priority_id'] ?? null;
+                    $results[] = $outcome;
+                }
+            } else {
+                $outcome = $this->evaluateScheme($profile, $schemeId, $schemeRules);
+                $outcome['scheme_name']       = $scheme['name'];
+                $outcome['scheme_short_name'] = $scheme['short_name'];
+                $outcome['scheme_code']       = $scheme['scheme_code'];
+                $outcome['scheme_level']      = $scheme['scheme_level'];
+                $outcome['theme_name']        = $scheme['theme_name'] ?? null;
+                $outcome['priority_id']       = $scheme['priority_id'] ?? null;
+                $results[] = $outcome;
             }
-            $outcome['scheme_name']       = $scheme['name'];
-            $outcome['scheme_short_name'] = $scheme['short_name'];
-            $outcome['scheme_code']       = $scheme['scheme_code'];
-            $outcome['scheme_level']      = $scheme['scheme_level'];
-            $outcome['theme_name']        = $scheme['theme_name'];
-            $outcome['missing_documents'] = [];
-            $outcome['missing_doc_count'] = 0;
-            $results[] = $outcome;
         }
 
-        usort($results, fn($a, $b) => $b['match_percent'] <=> $a['match_percent']);
+        usort($results, function ($a, $b) {
+            $order = [
+                self::ELIGIBLE  => 0,
+                self::POTENTIAL => 1,
+                self::VERIFY    => 2,
+                self::NOT       => 3,
+            ];
+            $cmp = ($order[$a['eligibility_status']] ?? 99) <=> ($order[$b['eligibility_status']] ?? 99);
+            if ($cmp !== 0) {
+                return $cmp;
+            }
+
+            if ($a['eligibility_status'] === self::POTENTIAL) {
+                $countA = (int)($a['missing_doc_count'] ?? count($a['missing_documents'] ?? []));
+                $countB = (int)($b['missing_doc_count'] ?? count($b['missing_documents'] ?? []));
+                if ($countA !== $countB) {
+                    return $countA <=> $countB;
+                }
+            }
+
+            $pA = $a['priority_id'] ?? null;
+            $pB = $b['priority_id'] ?? null;
+            $hasPA = ($pA !== null && $pA !== '');
+            $hasPB = ($pB !== null && $pB !== '');
+            if ($hasPA !== $hasPB) {
+                return $hasPA ? -1 : 1;
+            }
+            if ($hasPA && (int)$pA !== (int)$pB) {
+                return (int)$pA <=> (int)$pB;
+            }
+
+            $idA = (int)($a['scheme_id'] ?? $a['id'] ?? 0);
+            $idB = (int)($b['scheme_id'] ?? $b['id'] ?? 0);
+            if ($idA !== $idB) {
+                return $idA <=> $idB;
+            }
+
+            $mA = (int)($a['member_id'] ?? 0);
+            $mB = (int)($b['member_id'] ?? 0);
+            return $mA <=> $mB;
+        });
+
         return array_slice($results, 0, $limit);
     }
 
@@ -651,10 +1269,13 @@ class EligibilityEngine
     // SUPPORTING QUERIES
     // =================================================================
 
-    /** Active schemes that apply nationally or in the given State. */
-    public function applicableSchemes(?int $stateId): array
+    /**
+     * Active schemes that apply nationally or in the given State(s).
+     * Includes the union of permanent and current state applicability plus national schemes.
+     */
+    public function applicableSchemes(?int $stateId, ?int $currentStateId = null): array
     {
-        $sql = "SELECT s.id, s.scheme_code, s.name, s.short_name, s.scheme_level, s.state_id,
+        $sql = "SELECT s.id, s.scheme_code, s.name, s.short_name, s.scheme_level, s.state_id, s.priority_id,
                        th.name AS theme_name
                   FROM schemes s
                   LEFT JOIN scheme_themes th ON th.id = s.theme_id
@@ -663,13 +1284,24 @@ class EligibilityEngine
                    AND s.scheme_status <> 'Discontinued'";
         $bindings = [];
 
-        if ($stateId !== null) {
+        $states = array_values(array_unique(array_filter([$stateId, $currentStateId])));
+        if ($states !== []) {
+            $p1 = [];
+            $p2 = [];
+            foreach ($states as $i => $st) {
+                $k1 = 'st1_' . $i;
+                $k2 = 'st2_' . $i;
+                $p1[] = ':' . $k1;
+                $p2[] = ':' . $k2;
+                $bindings[$k1] = (int)$st;
+                $bindings[$k2] = (int)$st;
+            }
+            $inList1 = implode(', ', $p1);
+            $inList2 = implode(', ', $p2);
             $sql .= " AND (s.scheme_level = 'National'
-                           OR s.state_id = :state
+                           OR s.state_id IN ($inList1)
                            OR EXISTS (SELECT 1 FROM scheme_states ss
-                                       WHERE ss.scheme_id = s.id AND ss.state_id = :state2))";
-            $bindings['state']  = $stateId;
-            $bindings['state2'] = $stateId;
+                                       WHERE ss.scheme_id = s.id AND ss.state_id IN ($inList2)))";
         } else {
             $sql .= " AND s.scheme_level = 'National'";
         }
@@ -708,8 +1340,7 @@ class EligibilityEngine
     }
 
     /**
-     * Mandatory scheme documents the beneficiary has not uploaded (a
-     * rejected upload still counts as missing).
+     * Mandatory scheme documents the beneficiary has not uploaded.
      */
     public function missingDocuments(int $beneficiaryId, int $schemeId): array
     {
@@ -731,26 +1362,29 @@ class EligibilityEngine
     }
 
     // =================================================================
-    // EXPLANATION - section 20 requires the "why"
+    // EXPLANATION
     // =================================================================
 
-    /**
-     * Plain-language sentence, e.g.
-     * "Matched because Age is 62, BPL Status is Yes, State is Odisha."
-     */
     private function explain(string $status, array $outcome): string
     {
-        $passed  = array_map(fn($r) => $r['label'] . ' is ' . $r['actual'], $outcome['passed']);
-        $failed  = array_map(fn($r) => $r['label'] . ' is ' . $r['actual'] . ' (needs ' . $r['expected'] . ')', $outcome['failed']);
-        $unknown = array_map(fn($r) => $r['label'], $outcome['unknown']);
+        $passed = array_map(fn($r) => $r['label'] . ' is ' . $r['actual'], $outcome['passed'] ?? []);
+        $failed = array_map(fn($r) => $r['label'] . ' is ' . $r['actual'] . ' (needs ' . $r['expected'] . ')', $outcome['failed'] ?? []);
+        $unknown = array_map(fn($r) => $r['label'], $outcome['unknown'] ?? []);
+        $missingDocs = $outcome['missing_documents'] ?? [];
 
         $parts = [];
 
         if ($status === self::NOT) {
             $blockers = array_map(
                 fn($r) => $r['label'] . ' is ' . $r['actual'] . ' but the scheme requires ' . $r['expected'],
-                array_filter($outcome['failed'], fn($r) => !empty($r['mandatory']))
+                array_filter($outcome['failed'] ?? [], fn($r) => empty($r['is_document']))
             );
+            if ($blockers === []) {
+                $blockers = array_map(
+                    fn($r) => $r['label'] . ' is ' . $r['actual'] . ' but the scheme requires ' . $r['expected'],
+                    $outcome['failed'] ?? []
+                );
+            }
             $parts[] = 'Not eligible because ' . implode('; ', array_slice($blockers, 0, 3)) . '.';
             if ($passed) {
                 $parts[] = 'Other conditions met: ' . implode(', ', array_slice($passed, 0, 4)) . '.';
@@ -758,18 +1392,43 @@ class EligibilityEngine
             return implode(' ', $parts);
         }
 
+        if ($status === self::VERIFY) {
+            $unkQualifications = array_map(
+                fn($r) => $r['label'],
+                array_filter($outcome['unknown'] ?? [], fn($r) => empty($r['is_document']))
+            );
+            if ($unkQualifications) {
+                $parts[] = 'Still to confirm: ' . implode(', ', array_slice($unkQualifications, 0, 5)) . '.';
+            } elseif ($unknown) {
+                $parts[] = 'Still to confirm: ' . implode(', ', array_slice($unknown, 0, 5)) . '.';
+            }
+            if ($passed) {
+                $parts[] = 'Conditions met so far: ' . implode(', ', array_slice($passed, 0, 4)) . '.';
+            }
+            if ($parts === []) {
+                $parts[] = 'Eligibility could not be determined from the information recorded so far.';
+            }
+            return implode(' ', $parts);
+        }
+
+        if ($status === self::POTENTIAL) {
+            if ($passed) {
+                $parts[] = 'Matched because ' . implode(', ', array_slice($passed, 0, 5)) . '.';
+            }
+            if ($missingDocs) {
+                $parts[] = 'Required document(s) still needed: ' . implode(', ', array_slice($missingDocs, 0, 5)) . '.';
+            }
+            if ($parts === []) {
+                $parts[] = 'Potentially eligible pending document submission.';
+            }
+            return implode(' ', $parts);
+        }
+
+        // ELIGIBLE
         if ($passed) {
             $parts[] = 'Matched because ' . implode(', ', array_slice($passed, 0, 5)) . '.';
         }
-        if ($failed) {
-            $parts[] = 'Conditions not met: ' . implode('; ', array_slice($failed, 0, 3)) . '.';
-        }
-        if ($unknown) {
-            $parts[] = 'Still to confirm: ' . implode(', ', array_slice($unknown, 0, 5)) . '.';
-        }
-        if ($parts === []) {
-            $parts[] = 'Eligibility could not be determined from the information recorded so far.';
-        }
+        $parts[] = 'All qualification criteria and document requirements are met.';
         return implode(' ', $parts);
     }
 
@@ -819,10 +1478,10 @@ class EligibilityEngine
         }
         $attr = $this->attributes[$attributeKey] ?? null;
 
-        if ($attributeKey === 'state_id') {
+        if ($attributeKey === 'state_id' || $attributeKey === 'current_state_id') {
             return $this->stateNames[(int)$value] ?? ('State #' . (int)$value);
         }
-        if ($attributeKey === 'district_id') {
+        if ($attributeKey === 'district_id' || $attributeKey === 'current_district_id') {
             return $this->districtNames[(int)$value] ?? ('District #' . (int)$value);
         }
         if ($attr && $attr['data_type'] === 'bool') {
@@ -836,7 +1495,7 @@ class EligibilityEngine
             }
         }
         if ($attr && $attr['data_type'] === 'decimal' && $attr['unit'] === 'INR') {
-            return money($value);
+            return function_exists('money') ? money($value) : '₹' . number_format((float)$value, 2);
         }
         if ($attr && in_array($attr['data_type'], ['int', 'decimal'], true)) {
             return rtrim(rtrim(number_format((float)$value, 2, '.', ','), '0'), '.');
@@ -937,7 +1596,6 @@ class EligibilityEngine
 
     private function jsonReasons(array $reasons): string
     {
-        // Store just what the UI needs, so the JSON column stays small.
         $slim = array_map(fn($r) => [
             'label'     => $r['label']    ?? null,
             'actual'    => $r['actual']   ?? null,

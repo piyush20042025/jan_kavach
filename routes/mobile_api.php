@@ -17,6 +17,7 @@ use JanKavach\Controllers\mobile_api\MobileSchemeController;
 use JanKavach\Controllers\mobile_api\GeographyController;
 use JanKavach\Controllers\mobile_api\MobileFollowupController;
 use JanKavach\Controllers\mobile_api\BeneficiaryDocumentController;
+use JanKavach\Controllers\mobile_api\BeneficiaryMemberController;
 
 
 /** @var JanKavach\Core\Router $router */
@@ -122,6 +123,23 @@ $router->group(
                     '/schemes/{id}',
                     [MobileSchemeController::class, 'show']
                 );
+                $router->get('/schemes/sync', [MobileSchemeController::class, 'catalogSync']);
+                $router->get('/schemes/catalog-sync', [MobileSchemeController::class, 'catalogSync']);
+
+                $router->get('/beneficiaries/{id}/members', [BeneficiaryMemberController::class, 'index']);
+                $router->post('/beneficiaries/{id}/members', [BeneficiaryMemberController::class, 'store']);
+                $router->put('/beneficiaries/{id}/members/{memberId}', [BeneficiaryMemberController::class, 'update']);
+                $router->post('/beneficiaries/{id}/members/{memberId}', [BeneficiaryMemberController::class, 'update']);
+                $router->delete('/beneficiaries/{id}/members/{memberId}', [BeneficiaryMemberController::class, 'destroy']);
+                $router->post('/beneficiaries/{id}/members/{memberId}/delete', [BeneficiaryMemberController::class, 'destroy']);
+
+                $router->get('/beneficiaries/{id}/children', [BeneficiaryMemberController::class, 'index']);
+                $router->post('/beneficiaries/{id}/children', [BeneficiaryMemberController::class, 'store']);
+                $router->put('/beneficiaries/{id}/children/{memberId}', [BeneficiaryMemberController::class, 'update']);
+                $router->post('/beneficiaries/{id}/children/{memberId}', [BeneficiaryMemberController::class, 'update']);
+                $router->delete('/beneficiaries/{id}/children/{memberId}', [BeneficiaryMemberController::class, 'destroy']);
+                $router->post('/beneficiaries/{id}/children/{memberId}/delete', [BeneficiaryMemberController::class, 'destroy']);
+
 
 
                 $router->get('/geography/states', [GeographyController::class, 'states']);

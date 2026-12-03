@@ -253,6 +253,62 @@ require VIEW_PATH . '/partials/page-head.php'; ?>
                 </div>
             </div>
 
+            <!-- Aadhaar Address & Residence Verification -->
+            <div class="col-lg-6">
+                <div class="jk-card h-100">
+                    <div class="jk-card__head">
+                        <h3 class="jk-card__title"><i class="bi bi-shield-check"></i>Aadhaar Address &amp; Verification</h3>
+                    </div>
+                    <div class="jk-card__body">
+                        <?php
+                        $dbInstance = \JanKavach\Core\Database::getInstance();
+                        $aadhaarAttrs = $dbInstance->select(
+                            "SELECT attribute_key, value_text, value_number FROM beneficiary_profile_attributes
+                              WHERE beneficiary_id = :id
+                                AND attribute_key IN ('aadhaar_address_state_id', 'aadhaar_address_verification_status', 'address_verification_status', 'address_verification_notes')",
+                            ['id' => (int)$beneficiary['id']]
+                        );
+                        $aMap = [];
+                        foreach ($aadhaarAttrs as $ar) {
+                            $aMap[$ar['attribute_key']] = $ar['value_number'] !== null ? $ar['value_number'] : $ar['value_text'];
+                        }
+                        $aadhaarStateName = '-';
+                        if (!empty($aMap['aadhaar_address_state_id'])) {
+                            $aadhaarStateName = $dbInstance->scalar("SELECT name FROM states WHERE id = :s", ['s' => (int)$aMap['aadhaar_address_state_id']]) ?: ('State #' . (int)$aMap['aadhaar_address_state_id']);
+                        }
+                        ?>
+                        <div class="jk-dl">
+                            <div class="jk-dl__row">
+                                <div class="jk-dl__key">Aadhaar Address State</div>
+                                <div class="jk-dl__val fw-semibold"><?= e($aadhaarStateName) ?></div>
+                            </div>
+                            <div class="jk-dl__row">
+                                <div class="jk-dl__key">Address Verification</div>
+                                <div class="jk-dl__val">
+                                    <?php $avs = $aMap['address_verification_status'] ?? 'Pending'; ?>
+                                    <span class="badge <?= $avs === 'Verified' ? 'bg-success' : ($avs === 'Rejected' ? 'bg-danger' : 'bg-warning text-dark') ?>">
+                                        <?= e($avs) ?>
+                                    </span>
+                                </div>
+                            </div>
+                            <div class="jk-dl__row">
+                                <div class="jk-dl__key">Aadhaar Match Status</div>
+                                <div class="jk-dl__val">
+                                    <?php $aavs = $aMap['aadhaar_address_verification_status'] ?? 'Pending'; ?>
+                                    <span class="badge <?= $aavs === 'Matched' ? 'bg-success' : ($aavs === 'Mismatched' ? 'bg-danger' : 'bg-info text-dark') ?>">
+                                        <?= e($aavs) ?>
+                                    </span>
+                                </div>
+                            </div>
+                            <div class="jk-dl__row">
+                                <div class="jk-dl__key">Verification Notes</div>
+                                <div class="jk-dl__val"><?= e($aMap['address_verification_notes'] ?? '-') ?></div>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            </div>
+
             <!-- Collection & Record Details -->
             <div class="col-lg-6">
                 <div class="jk-card h-100">
@@ -370,15 +426,22 @@ require VIEW_PATH . '/partials/page-head.php'; ?>
                         <?php else: ?>
                             <div class="jk-table-wrap">
                                 <table class="jk-table jk-table--compact">
-                                    <thead><tr><th>Name</th><th>Relation</th><th>Gender</th><th class="num">Age</th><th>Flags</th>
+                                    <thead><tr><th>Name</th><th>Relation</th><th>Gender</th><th>DOB</th><th class="num">Age</th><th>Education</th><th>Flags</th>
                                         <?php if (can('beneficiary.edit')): ?><th></th><?php endif; ?></tr></thead>
                                     <tbody>
                                         <?php foreach ($beneficiary['members'] as $member): ?>
+                                            <?php
+                                            $calcAge = (!empty($member['dob']) && function_exists('age_from_dob'))
+                                                ? age_from_dob($member['dob'])
+                                                : ($member['age'] !== null ? (int)$member['age'] : null);
+                                            ?>
                                             <tr>
                                                 <td class="fw-semibold"><?= e($member['name']) ?></td>
                                                 <td><?= e($member['relation'] ?? '-') ?></td>
                                                 <td><?= e($member['gender'] ?? '-') ?></td>
-                                                <td class="num"><?= $member['age'] !== null ? (int)$member['age'] : '-' ?></td>
+                                                <td><?= e($member['dob'] ?? '-') ?></td>
+                                                <td class="num"><?= $calcAge !== null ? (int)$calcAge : '-' ?></td>
+                                                <td><?= e($member['education_level'] ?? '-') ?></td>
                                                 <td>
                                                     <?php if ((int)$member['is_disabled'] === 1): ?>
                                                         <span class="badge bg-warning text-dark">Disability</span>
@@ -565,8 +628,14 @@ require VIEW_PATH . '/partials/page-head.php'; ?>
             <div class="jk-card__head">
                 <h3 class="jk-card__title"><i class="bi bi-check2-square"></i>Potentially Eligible Schemes</h3>
                 <?php if (can('beneficiary.match')): ?>
-                    <a href="<?= e(url('/beneficiaries/' . (int)$beneficiary['id'] . '/matching')) ?>"
-                       class="btn btn-sm btn-outline-primary">Open matching workspace</a>
+                    <div class="d-flex gap-2">
+                        <a href="<?= e(url('/beneficiaries/' . (int)$beneficiary['id'] . '/matching?choose_applied=1')) ?>"
+                           class="btn btn-sm btn-outline-info">
+                            <i class="bi bi-check2-all me-1"></i>Already Applied Schemes
+                        </a>
+                        <a href="<?= e(url('/beneficiaries/' . (int)$beneficiary['id'] . '/matching')) ?>"
+                           class="btn btn-sm btn-outline-primary">Open matching workspace</a>
+                    </div>
                 <?php endif; ?>
             </div>
             <div class="jk-card__body jk-card__body--flush">
@@ -609,7 +678,27 @@ require VIEW_PATH . '/partials/page-head.php'; ?>
                                                 </div>
                                             </div>
                                         </td>
-                                        <td><?= badge($match['eligibility_status'], $variant) ?></td>
+                                        <?php
+                                        $isAlreadyAppliedRow = ($match['followup_status'] ?? null) === 'Complete'
+                                            && trim((string)($match['followup_notes'] ?? '')) === \JanKavach\Services\mobile_api\MobileFollowupService::ALREADY_APPLIED_NOTES;
+                                        $isGenuineCompleteRow = ($match['followup_status'] ?? null) === 'Complete' && !$isAlreadyAppliedRow;
+                                        ?>
+                                        <td>
+                                            <?= badge($match['eligibility_status'], $variant) ?>
+                                            <?php if ($isAlreadyAppliedRow): ?>
+                                                <div class="mt-1">
+                                                    <span class="badge bg-info-subtle text-info border border-info-subtle" style="font-size:.66rem">
+                                                        <i class="bi bi-check2-all me-1"></i>Already Applied
+                                                    </span>
+                                                </div>
+                                            <?php elseif ($isGenuineCompleteRow): ?>
+                                                <div class="mt-1">
+                                                    <span class="badge bg-success-subtle text-success border border-success-subtle" style="font-size:.66rem">
+                                                        <i class="bi bi-award me-1"></i>Benefit Received
+                                                    </span>
+                                                </div>
+                                            <?php endif; ?>
+                                        </td>
                                         <td>
                                             <?php if (empty($missing)): ?>
                                                 <span class="badge bg-success-subtle text-success">None</span>
@@ -888,9 +977,18 @@ require VIEW_PATH . '/partials/page-head.php'; ?>
                             <option value="Other">Other</option>
                         </select>
                     </div>
+                    <input type="hidden" id="m_member_id" name="member_id" value="">
                     <div class="col-6">
-                        <label class="form-label" for="m_age">Age</label>
+                        <label class="form-label" for="m_dob">Date of Birth</label>
+                        <input type="date" class="form-control" id="m_dob" name="dob">
+                    </div>
+                    <div class="col-6">
+                        <label class="form-label" for="m_age">Age (if DOB unknown)</label>
                         <input type="number" class="form-control" id="m_age" name="age" min="0" max="120">
+                    </div>
+                    <div class="col-6">
+                        <label class="form-label" for="m_education_level">Education Level</label>
+                        <input type="text" class="form-control" id="m_education_level" name="education_level" maxlength="60" placeholder="e.g. Primary, Class 8">
                     </div>
                     <div class="col-6">
                         <label class="form-label" for="m_occupation">Occupation</label>

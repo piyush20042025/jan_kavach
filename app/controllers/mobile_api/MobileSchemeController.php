@@ -339,4 +339,193 @@ class MobileSchemeController extends Controller
             'updated_at' => $scheme['updated_at'],
         ], 'Scheme details fetched successfully.');
     }
+
+    /**
+     * GET /schemes/sync or /schemes/catalog-sync
+     * Returns full versioned scheme catalog, rules, rule groups, document requirements,
+     * eligibility attributes, and lookup vocabulary for atomic offline persistence.
+     */
+    public function catalogSync(): void
+    {
+        // 1. Fetch active schemes
+        $schemes = $this->db->select(
+            "SELECT s.id, s.scheme_code, s.name, s.short_name, s.description,
+                    s.scheme_level, s.state_id, st.name AS state_name,
+                    s.scheme_status, s.active_enrollment, s.launch_year,
+                    s.priority_id, pl.rank_value AS priority_rank,
+                    s.theme_id, th.name AS theme_name, th.color AS theme_color, th.icon AS theme_icon,
+                    s.benefit_type, s.benefit_amount, s.benefit_description, s.application_mode,
+                    s.portal_url, s.source_url, s.updated_at
+               FROM schemes s
+               LEFT JOIN states st ON st.id = s.state_id
+               LEFT JOIN scheme_themes th ON th.id = s.theme_id
+               LEFT JOIN priority_levels pl ON pl.id = s.priority_id
+              WHERE s.deleted_at IS NULL
+                AND s.is_active = 1
+                AND s.scheme_status <> 'Discontinued'
+              ORDER BY s.id ASC"
+        );
+
+        $schemeIds = array_column($schemes, 'id');
+
+        // 2. Fetch scheme states
+        $schemeStatesMap = [];
+        if ($schemeIds !== []) {
+            [$h, $b] = \JanKavach\Core\Database::inClause($schemeIds, 'sid');
+            $stateRows = $this->db->select("SELECT scheme_id, state_id FROM scheme_states WHERE scheme_id IN ($h)", $b);
+            foreach ($stateRows as $sr) {
+                $schemeStatesMap[(int)$sr['scheme_id']][] = (int)$sr['state_id'];
+            }
+        }
+
+        // 3. Fetch rules
+        $rulesMap = [];
+        $engine = new \JanKavach\Libraries\EligibilityEngine($this->db);
+        $ruleRows = [];
+        if ($schemeIds !== []) {
+            [$h, $b] = \JanKavach\Core\Database::inClause($schemeIds, 'sid');
+            $ruleRows = $this->db->select(
+                "SELECT id, scheme_id, rule_group, attribute_key, operator, value1, value2, value_list,
+                        weight, is_mandatory, description, sort_order
+                   FROM scheme_eligibility_rules
+                  WHERE is_active = 1 AND scheme_id IN ($h)
+                  ORDER BY scheme_id, rule_group, sort_order, id",
+                $b
+            );
+            foreach ($ruleRows as $rr) {
+                $isChild = $engine->isChildAttribute($rr['attribute_key']);
+                $rulesMap[(int)$rr['scheme_id']][] = [
+                    'id'            => (int)$rr['id'],
+                    'rule_group'    => (int)$rr['rule_group'],
+                    'attribute_key' => $rr['attribute_key'],
+                    'operator'      => $rr['operator'],
+                    'value1'        => $rr['value1'],
+                    'value2'        => $rr['value2'],
+                    'value_list'    => $rr['value_list'],
+                    'weight'        => (int)$rr['weight'],
+                    'is_mandatory'  => (bool)$rr['is_mandatory'],
+                    'description'   => $rr['description'],
+                    'rule_scope'    => $isChild ? 'member' : 'household',
+                ];
+            }
+        }
+
+        // 4. Fetch scheme documents
+        $documentsMap = [];
+        if ($schemeIds !== []) {
+            [$h, $b] = \JanKavach\Core\Database::inClause($schemeIds, 'sid');
+            $docRows = $this->db->select(
+                "SELECT sd.scheme_id, sd.document_type_id, dt.name AS document_name, sd.is_mandatory
+                   FROM scheme_documents sd
+                   JOIN document_types dt ON dt.id = sd.document_type_id
+                  WHERE sd.scheme_id IN ($h)
+                  ORDER BY sd.scheme_id, sd.sort_order",
+                $b
+            );
+            foreach ($docRows as $dr) {
+                $documentsMap[(int)$dr['scheme_id']][] = [
+                    'document_type_id' => (int)$dr['document_type_id'],
+                    'document_name'    => $dr['document_name'],
+                    'is_mandatory'     => (bool)$dr['is_mandatory'],
+                ];
+            }
+        }
+
+        // Assemble schemes with rules and documents
+        $formattedSchemes = [];
+        $maxTimestamp = 0;
+        foreach ($schemes as $s) {
+            $sid = (int)$s['id'];
+            $rules = $rulesMap[$sid] ?? [];
+            $applicableStates = $schemeStatesMap[$sid] ?? [];
+            if ($s['state_id'] !== null) {
+                $applicableStates[] = (int)$s['state_id'];
+            }
+            $applicableStates = array_values(array_unique($applicableStates));
+
+            // Determine residence basis
+            $residenceBasis = 'national';
+            if ($s['scheme_level'] === 'State' || !empty($applicableStates)) {
+                $residenceBasis = 'domicile_required';
+                foreach ($rules as $r) {
+                    if ($r['attribute_key'] === 'current_state_id') {
+                        $residenceBasis = 'current_accepted';
+                        break;
+                    }
+                    if ($r['attribute_key'] === 'residence_state_id') {
+                        $residenceBasis = 'either_accepted';
+                        break;
+                    }
+                }
+            }
+
+            $isChildScoped = $engine->isChildScopedScheme($rules);
+
+            $ts = strtotime((string)$s['updated_at']) ?: 0;
+            if ($ts > $maxTimestamp) {
+                $maxTimestamp = $ts;
+            }
+
+            $formattedSchemes[] = [
+                'id'                => $sid,
+                'scheme_code'       => $s['scheme_code'],
+                'name'              => $s['name'],
+                'short_name'        => $s['short_name'],
+                'description'       => $s['description'],
+                'scheme_level'      => $s['scheme_level'],
+                'state_id'          => $s['state_id'] !== null ? (int)$s['state_id'] : null,
+                'state_name'        => $s['state_name'],
+                'applicable_states' => $applicableStates,
+                'residence_basis'   => $residenceBasis,
+                'evaluation_scope'  => $isChildScoped ? 'member' : 'household',
+                'priority_id'       => $s['priority_id'] !== null ? (int)$s['priority_id'] : null,
+                'priority_rank'     => $s['priority_rank'] !== null ? (int)$s['priority_rank'] : null,
+                'theme'             => [
+                    'id'    => $s['theme_id'] !== null ? (int)$s['theme_id'] : null,
+                    'name'  => $s['theme_name'],
+                    'color' => $s['theme_color'],
+                    'icon'  => $s['theme_icon'],
+                ],
+                'benefit'           => [
+                    'type'        => $s['benefit_type'],
+                    'amount'      => $s['benefit_amount'] !== null ? (float)$s['benefit_amount'] : null,
+                    'description' => $s['benefit_description'],
+                ],
+                'rules'             => $rules,
+                'documents'         => $documentsMap[$sid] ?? [],
+                'updated_at'        => $s['updated_at'],
+            ];
+        }
+
+        // 5. Fetch attributes catalog
+        $attributes = $engine->attributes();
+
+        // 6. Fetch lookups
+        $lookupRows = $this->db->select("SELECT lookup_key, code, label, numeric_value FROM lookup_options ORDER BY lookup_key, sort_order");
+        $lookups = [];
+        foreach ($lookupRows as $lr) {
+            $lookups[$lr['lookup_key']][] = [
+                'code'          => $lr['code'],
+                'label'         => $lr['label'],
+                'numeric_value' => $lr['numeric_value'] !== null ? (float)$lr['numeric_value'] : null,
+            ];
+        }
+
+        $versionStr = 'v_' . ($maxTimestamp ?: time()) . '_' . count($formattedSchemes);
+        $checksum = md5(json_encode($formattedSchemes));
+
+        $this->jsonSuccess([
+            'catalog_version' => $versionStr,
+            'last_updated'    => date('c', $maxTimestamp ?: time()),
+            'schemes'         => $formattedSchemes,
+            'attributes'      => array_values($attributes),
+            'lookup_values'   => $lookups,
+            'sync_metadata'   => [
+                'total_schemes'   => count($formattedSchemes),
+                'total_rules'     => count($ruleRows),
+                'checksum'        => $checksum,
+                'generated_at'    => date('c'),
+            ],
+        ], 'Scheme catalog synchronized successfully.');
+    }
 }

@@ -266,19 +266,21 @@ class EligibleSchemesService
      * Priority ID 1 first, Priority ID 2 second, ascending for other non-null priority IDs,
      * NULL priority IDs last, with secondary tie-break on match percentage and scheme ID.
      */
-    private function fetchEligibleSchemeMatches(int $beneficiaryId, string $statusFilter = 'Eligible'): array
+    public function fetchEligibleSchemeMatches(int $beneficiaryId, ?string $statusFilter = 'Eligible'): array
     {
         $statusClause = "AND m.eligibility_status = 'Eligible'";
-        $normalized = strtolower(trim($statusFilter));
+        $normalized = strtolower(trim((string)$statusFilter));
 
-        if ($normalized === 'all') {
-            $statusClause = "AND m.eligibility_status <> 'Not Eligible'";
+        if ($normalized === 'all' || $normalized === 'any' || $normalized === '*') {
+            $statusClause = "";
         } elseif ($normalized === 'positive' || $normalized === 'both') {
             $statusClause = "AND m.eligibility_status IN ('Eligible', 'Potentially Eligible')";
         } elseif ($normalized === 'potentially eligible' || $normalized === 'potential') {
             $statusClause = "AND m.eligibility_status = 'Potentially Eligible'";
         } elseif ($normalized === 'needs verification' || $normalized === 'verify') {
             $statusClause = "AND m.eligibility_status = 'Needs Verification'";
+        } elseif ($normalized === 'not eligible' || $normalized === 'not') {
+            $statusClause = "AND m.eligibility_status = 'Not Eligible'";
         }
 
         return $this->db->select(
@@ -355,9 +357,11 @@ class EligibleSchemesService
                    'Needs Verification',
                    'Not Eligible'
                ) ASC,
+               CASE WHEN m.eligibility_status = 'Potentially Eligible' THEN m.missing_doc_count ELSE 0 END ASC,
                CASE WHEN s.priority_id IS NULL THEN 1 ELSE 0 END ASC,
                s.priority_id ASC,
-               s.id ASC",
+               s.id ASC,
+               m.member_id ASC",
             ['beneficiary_id' => $beneficiaryId]
         );
     }
@@ -370,6 +374,9 @@ class EligibleSchemesService
         return [
             'match_id' => (int) $row['match_id'],
             'scheme_id' => (int) $row['scheme_id'],
+            'member_id' => !empty($row['member_id']) ? (int)$row['member_id'] : null,
+            'member_name' => $row['member_name'] ?? null,
+            'is_child_specific' => !empty($row['member_id']),
             'scheme_code' => $row['scheme_code'],
             'scheme_name' => $row['scheme_name'],
             'short_name' => $row['short_name'],

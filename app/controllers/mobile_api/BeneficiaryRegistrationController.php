@@ -471,9 +471,19 @@ class BeneficiaryRegistrationController extends Controller
                                     $id,
                                     $answers,
                                     $userId,
-                                    !empty($data['complete'])
+                                    true
                                 );
                             }
+
+                            if (!empty($data['members']) && is_array($data['members'])) {
+                                $this->syncBeneficiaryMembers($id, $data['members']);
+                            } elseif (!empty($data['children']) && is_array($data['children'])) {
+                                $this->syncBeneficiaryMembers($id, $data['children']);
+                            }
+                            $this->saveAddressAttributes($id, $data);
+
+                            $engine = new \JanKavach\Libraries\EligibilityEngine($this->db);
+                            $engine->matchAndStore($id, true);
 
                             return $id;
                         }
@@ -616,9 +626,19 @@ class BeneficiaryRegistrationController extends Controller
         if (isset($data['answers']) || isset($data['household']) || isset($data['has_children']) || isset($data['children_under_18']) || isset($data['children_in_school'])) {
             $answers = $this->normalizeAssessmentAnswers($data);
             if ($answers !== []) {
-                $this->beneficiaries->saveAssessment($id, $answers, $userId, !empty($data['complete']));
+                $this->beneficiaries->saveAssessment($id, $answers, $userId, true);
             }
         }
+
+        if (!empty($data['members']) && is_array($data['members'])) {
+            $this->syncBeneficiaryMembers($id, $data['members']);
+        } elseif (!empty($data['children']) && is_array($data['children'])) {
+            $this->syncBeneficiaryMembers($id, $data['children']);
+        }
+        $this->saveAddressAttributes($id, $data);
+
+        $engine = new \JanKavach\Libraries\EligibilityEngine($this->db);
+        $engine->matchAndStore($id, true);
 
         Audit::modified(
             'API',
@@ -942,5 +962,85 @@ class BeneficiaryRegistrationController extends Controller
         }
 
         return $digits;
+    }
+
+    /**
+     * Synchronize household members / child profiles during registration, edit or offline sync.
+     */
+    private function syncBeneficiaryMembers(int $beneficiaryId, array $members): void
+    {
+        if ($members === []) {
+            return;
+        }
+
+        foreach ($members as $m) {
+            if (!is_array($m) || empty($m['name'])) {
+                continue;
+            }
+
+            $dob = !empty($m['dob']) ? date('Y-m-d', strtotime((string)$m['dob'])) : null;
+            $age = null;
+            if ($dob && function_exists('age_from_dob')) {
+                $age = age_from_dob($dob);
+            } elseif (isset($m['age']) && $m['age'] !== '') {
+                $age = (int)$m['age'];
+            }
+
+            $memberData = [
+                'beneficiary_id'  => $beneficiaryId,
+                'name'            => mb_substr(trim((string)$m['name']), 0, 150),
+                'relation'        => isset($m['relation']) ? mb_substr(trim((string)$m['relation']), 0, 60) : null,
+                'gender'          => in_array($m['gender'] ?? '', ['Male', 'Female', 'Other'], true) ? $m['gender'] : null,
+                'dob'             => $dob,
+                'age'             => $age,
+                'education_level' => isset($m['education_level']) ? mb_substr(trim((string)$m['education_level']), 0, 60) : null,
+                'occupation'      => isset($m['occupation']) ? mb_substr(trim((string)$m['occupation']), 0, 80) : null,
+                'is_disabled'     => !empty($m['is_disabled']) ? 1 : 0,
+                'is_student'      => !empty($m['is_student']) ? 1 : 0,
+                'remarks'         => isset($m['remarks']) ? mb_substr(trim((string)$m['remarks']), 0, 255) : null,
+            ];
+
+            if (!empty($m['id']) && is_numeric($m['id'])) {
+                $memberId = (int)$m['id'];
+                $exists = $this->db->scalar('SELECT id FROM beneficiary_members WHERE id = :id AND beneficiary_id = :b',
+                    ['id' => $memberId, 'b' => $beneficiaryId]);
+                if ($exists) {
+                    $this->db->update('beneficiary_members', $memberData, ['id' => $memberId]);
+                    continue;
+                }
+            }
+
+            $this->db->insert('beneficiary_members', $memberData);
+        }
+    }
+
+    /**
+     * Persist dynamic address and verification attributes.
+     */
+    private function saveAddressAttributes(int $beneficiaryId, array $data): void
+    {
+        $keys = [
+            'aadhaar_address_state_id',
+            'aadhaar_address_verification_status',
+            'address_verification_status',
+            'address_verification_notes'
+        ];
+
+        foreach ($keys as $k) {
+            $val = $data[$k] ?? ($data['answers'][$k] ?? null);
+            if ($val !== null && $val !== '') {
+                $num = is_numeric($val) ? (float)$val : null;
+                $txt = (string)$val;
+                $this->db->upsert('beneficiary_profile_attributes', [
+                    'beneficiary_id' => $beneficiaryId,
+                    'attribute_key'  => $k,
+                    'value_text'     => $txt,
+                    'value_number'   => $num,
+                    'value_bool'     => null,
+                    'value_date'     => null,
+                    'source'         => 'assessment',
+                ], ['value_text', 'value_number', 'source']);
+            }
+        }
     }
 }

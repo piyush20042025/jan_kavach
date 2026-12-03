@@ -38,7 +38,9 @@ class Response
             header('Cache-Control: no-store, no-cache, must-revalidate');
         }
         echo json_encode($data, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
-        exit;
+        if (!defined('CLI_TEST_MODE')) {
+            exit;
+        }
     }
 
     public static function success($data = null, string $message = 'OK', int $status = 200): void

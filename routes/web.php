@@ -130,6 +130,8 @@ $router->group(['middleware' => ['auth', 'password']], function ($router) {
         // Scheme matching (section 20)
         $router->get('/{id}/matching',   [MatchingController::class, 'show'])->middleware('permission:beneficiary.match');
         $router->post('/{id}/matching',  [MatchingController::class, 'run'])->middleware('permission:beneficiary.match', 'csrf');
+        $router->get('/{id}/matching/already-applied',  [MatchingController::class, 'alreadyAppliedData'])->middleware('permission:beneficiary.match');
+        $router->post('/{id}/matching/already-applied', [MatchingController::class, 'saveAlreadyApplied'])->middleware('permission:beneficiary.match', 'csrf');
         $router->get('/{id}/matching/{schemeId}/explain', [MatchingController::class, 'explain'])->middleware('permission:beneficiary.match');
 
         // Field visits

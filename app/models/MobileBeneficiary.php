@@ -364,6 +364,49 @@ class MobileBeneficiary extends Model
         $row['current_village_id']        = $row['current_village_id'] !== null ? (int) $row['current_village_id'] : null;
         $row['consent_given']             = (bool) $row['consent_given'];
 
+        // Dynamic address & verification attributes
+        $attrRows = $this->db->select(
+            "SELECT attribute_key, value_text, value_number
+               FROM beneficiary_profile_attributes
+              WHERE beneficiary_id = :id
+                AND attribute_key IN ('aadhaar_address_state_id', 'aadhaar_address_verification_status', 'address_verification_status', 'address_verification_notes')",
+            ['id' => $row['id']]
+        );
+        $attrMap = [];
+        foreach ($attrRows as $ar) {
+            $attrMap[$ar['attribute_key']] = $ar['value_number'] !== null ? (int)$ar['value_number'] : $ar['value_text'];
+        }
+        $row['aadhaar_address_state_id']          = isset($attrMap['aadhaar_address_state_id']) ? (int)$attrMap['aadhaar_address_state_id'] : null;
+        $row['aadhaar_address_verification_status'] = $attrMap['aadhaar_address_verification_status'] ?? null;
+        $row['address_verification_status']       = $attrMap['address_verification_status'] ?? null;
+        $row['address_verification_notes']        = $attrMap['address_verification_notes'] ?? null;
+
+        // Members & Child profiles
+        $memberRows = $this->db->select(
+            "SELECT id, beneficiary_id, name, relation, gender, dob, age, education_level, occupation, is_disabled, is_student, remarks, created_at
+               FROM beneficiary_members
+              WHERE beneficiary_id = :id
+              ORDER BY id ASC",
+            ['id' => $row['id']]
+        );
+        $row['members'] = array_map(function ($m) {
+            $dobAge = (!empty($m['dob']) && function_exists('age_from_dob')) ? age_from_dob($m['dob']) : null;
+            $calcAge = ($dobAge !== null) ? $dobAge : ($m['age'] !== null ? (int)$m['age'] : null);
+            return [
+                'id'              => (int)$m['id'],
+                'name'            => $m['name'],
+                'relation'        => $m['relation'],
+                'gender'          => $m['gender'],
+                'dob'             => $m['dob'],
+                'age'             => $calcAge,
+                'education_level' => $m['education_level'],
+                'occupation'      => $m['occupation'],
+                'is_disabled'     => (bool)$m['is_disabled'],
+                'is_student'      => (bool)$m['is_student'],
+                'remarks'         => $m['remarks'],
+            ];
+        }, $memberRows);
+
         return $row;
     }
 }
