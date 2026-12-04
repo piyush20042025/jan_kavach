@@ -179,7 +179,13 @@ class Router
         }
 
         if ($methodMismatch) {
+            if ($request->isAjax()) {
+                Response::error('The ' . $method . ' method is not allowed for this URL.', null, 405);
+            }
             Response::abort(405, 'The ' . $method . ' method is not allowed for this URL.');
+        }
+        if ($request->isAjax()) {
+            Response::error('The requested API endpoint could not be found.', null, 404);
         }
         Response::abort(404, 'The page you requested could not be found.');
     }

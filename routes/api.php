@@ -17,8 +17,17 @@ use JanKavach\Controllers\Api\ApiGeoController;
 use JanKavach\Controllers\Api\ApiMasterController;
 use JanKavach\Controllers\Api\ApiMatchingController;
 use JanKavach\Controllers\Api\ApiSchemeController;
+use JanKavach\Controllers\Api\ApiSupportCenterController;
 
 /** @var JanKavach\Core\Router $router */
+
+$router->group([
+    'prefix'     => 'api/admin/settings',
+    'middleware' => ['auth', 'role:SUPER_ADMIN'],
+], function ($router) {
+    $router->get('/support-center', [ApiSupportCenterController::class, 'show']);
+    $router->put('/support-center', [ApiSupportCenterController::class, 'update'])->middleware('csrf');
+});
 
 $router->group(['prefix' => 'api/v1'], function ($router) {
 

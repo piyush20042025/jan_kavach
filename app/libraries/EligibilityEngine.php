@@ -257,7 +257,12 @@ class EligibilityEngine
         }
 
         if (isset($profile['has_bank_account']) && $profile['has_bank_account'] !== '') {
-            $profile['has_bank_account'] = $this->toBool($profile['has_bank_account']) ? 1 : 0;
+            $rawBank = strtoupper(trim((string)$profile['has_bank_account']));
+            if (in_array($rawBank, ['UNKNOWN', 'NA', 'N/A', 'NULL'], true)) {
+                unset($profile['has_bank_account']);
+            } else {
+                $profile['has_bank_account'] = $this->toBool($profile['has_bank_account']) ? 1 : 0;
+            }
         }
 
         if ((!isset($profile['has_income_certificate']) || $profile['has_income_certificate'] === '')
@@ -386,7 +391,14 @@ class EligibilityEngine
             'has_income_certificate'              => 'Income Certificate',
             'has_caste_certificate'               => 'Caste Certificate',
             'has_disability_certificate'          => 'Disability Certificate / UDID',
-            'has_bank_account'                    => 'Bank Account',
+            'has_bank_account'                    => 'Bank Account Details',
+            'bank_account_available'              => 'Bank Account Details',
+            'doc_bank_details'                    => 'Bank Account Details',
+            'doc_bank_account_details'            => 'Bank Account Details',
+            'bank_details_available'              => 'Bank Account Details',
+            'doc_bank_passbook'                   => 'Bank Account Details',
+            'bank_passbook_available'             => 'Bank Account Details',
+            'has_bank_passbook'                   => 'Bank Account Details',
             'bank_aadhaar_linked'                 => 'Aadhaar-linked Bank Account',
             'phone_aadhaar_linked'                => 'Phone Linked to Aadhaar',
             'has_eshram'                          => 'e-Shram Card',
@@ -411,6 +423,53 @@ class EligibilityEngine
             $label = substr($label, 0, -10);
         }
         return trim($label);
+    }
+
+    /**
+     * Canonical document identity key for attribute-level document rules so aliases
+     * deduplicate cleanly and never appear in both available and missing lists.
+     */
+    private function canonicalDocumentKey(string $attributeKey): string
+    {
+        static $map = [
+            'has_aadhaar'                         => 'AADHAAR',
+            'doc_aadhaar'                         => 'AADHAAR',
+            'doc_aadhaar_card'                    => 'AADHAAR',
+            'doc_pan'                             => 'PAN',
+            'doc_voter_id'                        => 'VOTER_ID',
+            'doc_birth_certificate'               => 'BIRTH_CERT',
+            'doc_death_certificate'               => 'DEATH_CERT',
+            'doc_ration_aay'                      => 'RATION_CARD',
+            'doc_ration_phh'                      => 'RATION_CARD',
+            'has_ration_card'                     => 'RATION_CARD',
+            'doc_disability_card'                 => 'DISABILITY_CERT',
+            'has_disability_certificate'          => 'DISABILITY_CERT',
+            'has_income_certificate'              => 'INCOME_CERT',
+            'doc_income'                          => 'INCOME_CERT',
+            'has_caste_certificate'               => 'CASTE_CERT',
+            'doc_caste'                           => 'CASTE_CERT',
+            'doc_bank_details'                    => 'BANK_DETAILS',
+            'doc_bank_account_details'            => 'BANK_DETAILS',
+            'bank_account_available'              => 'BANK_DETAILS',
+            'bank_details_available'              => 'BANK_DETAILS',
+            'has_bank_account'                    => 'BANK_DETAILS',
+            'doc_bank_passbook'                   => 'BANK_DETAILS',
+            'bank_passbook_available'             => 'BANK_DETAILS',
+            'has_bank_passbook'                   => 'BANK_DETAILS',
+            'bank_aadhaar_linked'                 => 'ATTR_BANK_AADHAAR_LINKED',
+            'phone_aadhaar_linked'                => 'ATTR_PHONE_AADHAAR_LINKED',
+            'has_eshram'                          => 'ESHRAM',
+            'has_job_card'                        => 'JOB_CARD',
+            'has_abha'                            => 'ABHA',
+            'doc_domicile_certificate'            => 'RESIDENCE',
+            'has_domicile_certificate'            => 'RESIDENCE',
+            'address_proof'                       => 'ADDRESS_PROOF',
+            'address_verification_status'         => 'ADDRESS_VERIFICATION',
+            'aadhaar_address_verification_status' => 'AADHAAR_ADDRESS_VERIFICATION',
+        ];
+
+        $lower = strtolower(trim($attributeKey));
+        return $map[$lower] ?? ('ATTR_' . strtoupper($lower));
     }
 
     /**
@@ -679,8 +738,8 @@ class EligibilityEngine
         $passedQualificationCount = 0;
         $qualificationFailed = false;
         $qualificationUnknown = false;
-        $missingDocs = [];
-        $availableDocs = [];
+        $missingByCanon = [];
+        $availableByCanon = [];
 
         foreach ($rules as $rule) {
             $isMandatory = (int)($rule['is_mandatory'] ?? 0) === 1;
@@ -695,11 +754,14 @@ class EligibilityEngine
             $isDoc = $this->isDocumentAttribute($key);
 
             if ($isDoc) {
-                $docName = $this->cleanDocumentLabel($key);
+                $docName  = $this->cleanDocumentLabel($key);
+                $canonKey = $this->canonicalDocumentKey($key);
 
                 if (!in_array($rule['operator'], ['is_set', 'not_set'], true)
                     && ($value === null || $value === '')) {
-                    $missingDocs[] = $docName;
+                    if ($docName !== '' && !isset($missingByCanon[$canonKey])) {
+                        $missingByCanon[$canonKey] = $docName;
+                    }
                     $unknown[] = [
                         'attribute'   => $key,
                         'label'       => $label,
@@ -713,7 +775,9 @@ class EligibilityEngine
                 }
 
                 if ($this->test($value, $rule)) {
-                    $availableDocs[] = $docName;
+                    if ($docName !== '' && !isset($availableByCanon[$canonKey])) {
+                        $availableByCanon[$canonKey] = $docName;
+                    }
                     $passed[] = [
                         'attribute'   => $key,
                         'label'       => $label,
@@ -724,7 +788,9 @@ class EligibilityEngine
                         'is_document' => true,
                     ];
                 } else {
-                    $missingDocs[] = $docName;
+                    if ($docName !== '' && !isset($missingByCanon[$canonKey])) {
+                        $missingByCanon[$canonKey] = $docName;
+                    }
                     $failed[] = [
                         'attribute'   => $key,
                         'label'       => $label,
@@ -782,10 +848,10 @@ class EligibilityEngine
             }
         }
 
-        // Clean & deduplicate documents
-        $missingDocs = array_values(array_unique(array_filter($missingDocs)));
-        $availableDocs = array_values(array_unique(array_filter($availableDocs)));
-        $availableDocs = array_values(array_diff($availableDocs, $missingDocs));
+        // Canonical deduplication: Missing = Required - Available; never appear in both.
+        $missingByCanon = array_diff_key($missingByCanon, $availableByCanon);
+        $missingDocs    = array_values(array_unique(array_filter($missingByCanon)));
+        $availableDocs  = array_values(array_unique(array_filter($availableByCanon)));
 
         // Deterministic Two-Tier Grading: Canonical Model 1
         if ($qualificationFailed) {
@@ -1345,11 +1411,12 @@ class EligibilityEngine
     public function missingDocuments(int $beneficiaryId, int $schemeId): array
     {
         $rows = $this->db->select(
-            "SELECT dt.name
+            "SELECT DISTINCT dt.id, dt.code, dt.name
                FROM scheme_documents sd
                JOIN document_types dt ON dt.id = sd.document_type_id
               WHERE sd.scheme_id = :scheme
                 AND sd.is_mandatory = 1
+                AND dt.is_active = 1
                 AND NOT EXISTS (
                       SELECT 1 FROM beneficiary_documents bd
                        WHERE bd.beneficiary_id = :ben
@@ -1358,7 +1425,17 @@ class EligibilityEngine
               ORDER BY sd.sort_order, dt.name",
             ['scheme' => $schemeId, 'ben' => $beneficiaryId]
         );
-        return array_column($rows, 'name');
+        $names = [];
+        foreach ($rows as $row) {
+            $code = strtoupper(trim((string)($row['code'] ?? '')));
+            $name = in_array($code, ['BANK_PASSBOOK', 'BANK_PASS_BOOK', 'BANK_DETAILS'], true)
+                ? 'Bank Account Details'
+                : (string)($row['name'] ?? '');
+            if ($name !== '') {
+                $names[] = $name;
+            }
+        }
+        return array_values(array_unique($names));
     }
 
     // =================================================================

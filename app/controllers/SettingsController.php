@@ -9,6 +9,7 @@ use JanKavach\Core\Flash;
 use JanKavach\Core\Validator;
 use JanKavach\Libraries\EligibilityEngine;
 use JanKavach\Models\Master;
+use JanKavach\Services\SupportCenterService;
 
 /**
  * Application settings, the assessment questionnaire and the eligibility
@@ -20,6 +21,7 @@ use JanKavach\Models\Master;
  */
 class SettingsController extends Controller
 {
+    private const SUPPORT_CENTER_KEYS = [SupportCenterService::KEY_PHONE, SupportCenterService::KEY_EMAIL];
     public function index(): void
     {
         $settings = $this->db->select(
@@ -27,6 +29,9 @@ class SettingsController extends Controller
 
         $grouped = [];
         foreach ($settings as $setting) {
+            if (in_array((string)$setting['setting_key'], self::SUPPORT_CENTER_KEYS, true)) {
+                continue;
+            }
             $grouped[$setting['setting_group']][] = $setting;
         }
 
@@ -34,6 +39,8 @@ class SettingsController extends Controller
             'pageTitle'   => 'Settings',
             'breadcrumbs' => [['label' => 'Settings']],
             'grouped'     => $grouped,
+            'isSuperAdmin'  => Auth::isSuperAdmin(),
+            'supportCenter' => Auth::isSuperAdmin() ? (new SupportCenterService($this->db))->forAdmin() : null,
             'groupLabels' => [
                 'general'      => 'General',
                 'matching'     => 'Scheme Matching',
@@ -63,6 +70,9 @@ class SettingsController extends Controller
         $errors  = [];
 
         foreach ($posted as $key => $value) {
+            if (in_array((string)$key, self::SUPPORT_CENTER_KEYS, true)) {
+                continue;   // managed exclusively via SUPER_ADMIN Support Center API
+            }
             if (!isset($definitions[$key])) {
                 continue;   // ignore anything not defined as editable
             }

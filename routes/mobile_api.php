@@ -18,9 +18,30 @@ use JanKavach\Controllers\mobile_api\GeographyController;
 use JanKavach\Controllers\mobile_api\MobileFollowupController;
 use JanKavach\Controllers\mobile_api\BeneficiaryDocumentController;
 use JanKavach\Controllers\mobile_api\BeneficiaryMemberController;
+use JanKavach\Controllers\mobile_api\SupportCenterController;
 
 
 /** @var JanKavach\Core\Router $router */
+
+/*
+|--------------------------------------------------------------------------
+| Mobile Support Center & Root Aliases
+|--------------------------------------------------------------------------
+*/
+$router->get(
+    '/api/mobile/support-center',
+    [SupportCenterController::class, 'index']
+)->middleware('mobile_auth');
+
+$router->get(
+    '/api/mobile/geography/master-data',
+    [GeographyController::class, 'masterData']
+)->middleware('mobile_auth');
+
+$router->get(
+    '/api/mobile/geography/master-data/summary',
+    [GeographyController::class, 'masterDataSummary']
+)->middleware('mobile_auth');
 
 /*
 |--------------------------------------------------------------------------
@@ -118,13 +139,13 @@ $router->group(
                     '/schemes',
                     [MobileSchemeController::class, 'index']
                 );
+                $router->get('/schemes/sync', [MobileSchemeController::class, 'catalogSync']);
+                $router->get('/schemes/catalog-sync', [MobileSchemeController::class, 'catalogSync']);
 
                 $router->get(
                     '/schemes/{id}',
                     [MobileSchemeController::class, 'show']
                 );
-                $router->get('/schemes/sync', [MobileSchemeController::class, 'catalogSync']);
-                $router->get('/schemes/catalog-sync', [MobileSchemeController::class, 'catalogSync']);
 
                 $router->get('/beneficiaries/{id}/members', [BeneficiaryMemberController::class, 'index']);
                 $router->post('/beneficiaries/{id}/members', [BeneficiaryMemberController::class, 'store']);
@@ -148,6 +169,7 @@ $router->group(
                 $router->get('/geography/gram-panchayats/{blockId}', [GeographyController::class, 'gramPanchayats']);
                 $router->get('/geography/villages/{gpId}', [GeographyController::class, 'villages']);
                 $router->get('/geography/master-data', [GeographyController::class, 'masterData']);
+                $router->get('/geography/master-data/summary', [GeographyController::class, 'masterDataSummary']);
                 $router->get('/geography/villages-by-block/{blockId}', [GeographyController::class, 'villagesByBlock']);
 
                 /*
@@ -182,6 +204,8 @@ $router->group(
 
                 $router->get('/followup/schemes/{id}/documents', [MobileFollowupController::class, 'schemeDocuments']);
                 $router->get('/followups/schemes/{id}/documents', [MobileFollowupController::class, 'schemeDocuments']);
+
+                $router->get('/support-center', [SupportCenterController::class, 'index']);
 
                 $router->post(
                     '/auth/logout',

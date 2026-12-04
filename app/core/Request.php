@@ -53,9 +53,12 @@ class Request
         return $this->method() === 'GET';
     }
 
-    /** True for XHR / fetch calls so controllers can answer with JSON. */
+    /** True for XHR / fetch / API calls so controllers can answer with JSON. */
     public function isAjax(): bool
     {
+        if (str_starts_with($this->path(), '/api/')) {
+            return true;
+        }
         if (strtolower($this->server['HTTP_X_REQUESTED_WITH'] ?? '') === 'xmlhttprequest') {
             return true;
         }

@@ -32,12 +32,25 @@ class Response
 
     public static function json($data, int $status = 200): void
     {
+        if (!defined('CLI_TEST_MODE')) {
+            while (ob_get_level() > 0) {
+                ob_end_clean();
+            }
+        }
+        $encoded = json_encode(
+            $data,
+            JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE
+        );
+        if ($encoded === false) {
+            $status  = 500;
+            $encoded = '{"success":false,"message":"Failed to encode JSON response.","errors":null}';
+        }
         if (!headers_sent()) {
             http_response_code($status);
             header('Content-Type: application/json; charset=utf-8');
             header('Cache-Control: no-store, no-cache, must-revalidate');
         }
-        echo json_encode($data, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+        echo $encoded;
         if (!defined('CLI_TEST_MODE')) {
             exit;
         }

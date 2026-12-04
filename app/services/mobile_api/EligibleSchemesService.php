@@ -14,34 +14,95 @@ class EligibleSchemesService
     private Beneficiary $beneficiaries;
 
     /**
-     * Map of document_types.code to beneficiary_profile_attributes.attribute_key(s).
+     * Map canonical document_types.code to beneficiary_profile_attributes availability keys.
      *
-     * A document code can map to:
-     * - A single attribute key string (e.g. 'doc_aadhaar')
-     * - An array of attribute keys (e.g. ['doc_ration_aay', 'doc_ration_phh']),
-     *   where having ANY of them marked Yes/true satisfies availability.
+     * Rules:
+     * - `has_bank_account` = Yes satisfies `BANK_DETAILS` ("Bank Account Details").
+     * - `BANK_PASSBOOK` is consolidated into `BANK_DETAILS` because the project only uses
+     *   Bank Account Details (`has_bank_account`) without a separate Bank Passbook option.
      */
     private const DOCUMENT_ATTRIBUTE_MAP = [
-        // Confirmed mappings
-        'AADHAAR'         => ['doc_aadhaar', 'has_aadhaar'],
-        'BIRTH_CERT'      => 'doc_birth_certificate',
-        'PAN'             => 'doc_pan',
-        'VOTER_ID'        => 'doc_voter_id',
-        'CASTE_CERT'      => 'has_caste_certificate',
-        'INCOME_CERT'     => 'has_income_certificate',
+        'AADHAAR'         => ['doc_aadhaar', 'doc_aadhaar_card', 'has_aadhaar'],
+        'BIRTH_CERT'      => ['doc_birth_certificate'],
+        'PAN'             => ['doc_pan'],
+        'VOTER_ID'        => ['doc_voter_id'],
+        'CASTE_CERT'      => ['has_caste_certificate', 'doc_caste', 'doc_caste_certificate'],
+        'INCOME_CERT'     => ['has_income_certificate', 'doc_income', 'doc_income_certificate'],
+        'RATION_CARD'     => ['doc_ration_aay', 'doc_ration_phh', 'has_ration_card'],
+        'DEATH_CERT'      => ['doc_death_certificate'],
+        'BANK_DETAILS'    => ['has_bank_account', 'bank_account_available', 'doc_bank_details', 'doc_bank_account_details', 'bank_details_available', 'bank_account_details_available'],
+        'DISABILITY_CERT' => ['has_disability_certificate', 'doc_disability_card', 'doc_disability_certificate'],
+        'UDID'            => ['doc_udid', 'has_disability_certificate', 'doc_disability_card'],
+        'ESHRAM'          => ['has_eshram', 'doc_eshram'],
+        'JOB_CARD'        => ['has_job_card', 'doc_job_card'],
+        'ABHA'            => ['has_abha', 'doc_abha'],
+        'RESIDENCE'       => ['doc_domicile_certificate', 'has_domicile_certificate'],
+        'ADDRESS_PROOF'   => ['doc_address_proof', 'address_proof'],
+    ];
 
-        // Ration card special handling: available if either AAY or PHH is Yes
-        'RATION_CARD'     => ['doc_ration_aay', 'doc_ration_phh'],
+    private const CODE_ALIASES = [
+        'AADHAAR_CARD'         => 'AADHAAR',
+        'ADHAAR'               => 'AADHAAR',
+        'ADHAAR_CARD'          => 'AADHAAR',
+        'BANK_ACCOUNT_DETAILS' => 'BANK_DETAILS',
+        'BANK_ACCOUNT_DETAIL'  => 'BANK_DETAILS',
+        'BANK_PASSBOOK'        => 'BANK_DETAILS',
+        'BANK_PASS_BOOK'       => 'BANK_DETAILS',
+        'DOMICILE'             => 'RESIDENCE',
+        'DOMICILE_CERT'        => 'RESIDENCE',
+    ];
 
-        // Established from registration assessment questionnaire and prompt
-        'DEATH_CERT'      => 'doc_death_certificate',
-        'BANK_DETAILS'    => 'has_bank_account',
-        'BANK_PASSBOOK'   => 'has_bank_account',
-        'DISABILITY_CERT' => ['has_disability_certificate', 'doc_disability_card'],
-        'UDID'            => ['has_disability_certificate', 'doc_disability_card'],
-        'ESHRAM'          => 'has_eshram',
-        'JOB_CARD'        => 'has_job_card',
-        'ABHA'            => 'has_abha',
+    private const NAME_TO_CANON_CODE = [
+        'aadhaar'                           => 'AADHAAR',
+        'aadhaar card'                      => 'AADHAAR',
+        'adhaar card'                       => 'AADHAAR',
+        'voter id (epic)'                   => 'VOTER_ID',
+        'voter id'                          => 'VOTER_ID',
+        'pan card'                          => 'PAN',
+        'passport size photograph'          => 'PHOTO',
+        'birth certificate'                 => 'BIRTH_CERT',
+        'age proof'                         => 'AGE_PROOF',
+        'death certificate'                 => 'DEATH_CERT',
+        'residence / domicile certificate'  => 'RESIDENCE',
+        'domicile certificate'              => 'RESIDENCE',
+        'address proof'                     => 'ADDRESS_PROOF',
+        'ration card'                       => 'RATION_CARD',
+        'bpl certificate'                   => 'BPL_CERT',
+        'income certificate'                => 'INCOME_CERT',
+        'caste certificate'                 => 'CASTE_CERT',
+        'minority community certificate'    => 'MINORITY_CERT',
+        'ews certificate'                   => 'EWS_CERT',
+        'bank passbook'                     => 'BANK_DETAILS',
+        'bank account'                      => 'BANK_DETAILS',
+        'bank details'                      => 'BANK_DETAILS',
+        'bank account details'              => 'BANK_DETAILS',
+        'bank account detail'               => 'BANK_DETAILS',
+        'disability certificate'            => 'DISABILITY_CERT',
+        'disability certificate / udid'     => 'DISABILITY_CERT',
+        'udid card'                         => 'UDID',
+        'medical records'                   => 'MEDICAL_RECORD',
+        'pregnancy proof / mcp card'        => 'PREGNANCY_PROOF',
+        'abha (health id)'                  => 'ABHA',
+        'land records'                      => 'LAND_RECORD',
+        'kisan credit card'                 => 'KISAN_CARD',
+        'soil health card'                  => 'SOIL_CARD',
+        'school / college id card'          => 'SCHOOL_ID',
+        'previous year marksheet'           => 'MARKSHEET',
+        'bonafide student certificate'      => 'BONAFIDE',
+        'fee receipt'                       => 'FEE_RECEIPT',
+        'marriage certificate'              => 'MARRIAGE_CERT',
+        'widow certificate'                 => 'WIDOW_CERT',
+        'weaver id card'                    => 'WEAVER_ID',
+        'worker id / bocw registration card'=> 'WORKER_ID',
+        'e-shram card'                      => 'ESHRAM',
+        'mgnrega job card'                  => 'JOB_CARD',
+        'electricity bill'                  => 'ELECTRICITY',
+        'pension payment order'             => 'PPO',
+        'self declaration'                  => 'SELF_DECL',
+        'guardian consent'                  => 'GUARDIAN_CONSENT',
+        'fir / police report copy'          => 'FIR_COPY',
+        'enterprise / udyam registration'   => 'ENTERPRISE_DOC',
+        'other supporting document'         => 'OTHER',
     ];
 
     public function __construct()
@@ -130,7 +191,10 @@ class EligibleSchemesService
         $rows = $this->fetchEligibleSchemeMatches($beneficiaryId, $statusFilter);
 
         // Batch-fetch and partition required documents into available & missing lists
-        $schemeIds = array_map(static fn(array $r): int => (int) $r['scheme_id'], $rows);
+        $schemeIds = array_values(array_unique(array_map(
+            static fn(array $r): int => (int) $r['scheme_id'],
+            $rows
+        )));
         $schemeDocumentsMap = $this->fetchSchemeDocumentsMap($schemeIds, $beneficiaryId);
 
         $eligibleSchemes = [];
@@ -411,8 +475,11 @@ class EligibleSchemesService
             'passed_reasons' => $this->decodeJsonList($row['passed_reasons'] ?? null),
             'failed_reasons' => $this->decodeJsonList($row['failed_reasons'] ?? null),
             'unknown_reasons' => $this->decodeJsonList($row['unknown_reasons'] ?? null),
-            'missing_documents' => $this->decodeJsonList($row['missing_documents'] ?? null),
-            'missing_doc_count' => (int) ($row['missing_doc_count'] ?? 0),
+            'missing_documents' => $topMissingDocs = $this->reconcileTopMissingDocuments(
+                $this->decodeJsonList($row['missing_documents'] ?? null),
+                $documents
+            ),
+            'missing_doc_count' => count($topMissingDocs),
             'documents' => $documents ?? [
                 'available_documents' => [],
                 'missing_documents'   => [],
@@ -440,18 +507,60 @@ class EligibleSchemesService
 
     /**
      * Efficiently fetch required documents for all returned schemes and partition them
-     * into available_documents and missing_documents based on beneficiary profile attributes.
+     * into deduplicated available_documents and missing_documents using canonical
+     * document identities (Required minus Available).
      *
      * @param int[] $schemeIds
      * @return array<int, array{available_documents: array, missing_documents: array}>
      */
     private function fetchSchemeDocumentsMap(array $schemeIds, int $beneficiaryId): array
     {
+        $schemeIds = array_values(array_unique(array_filter(
+            array_map('intval', $schemeIds),
+            static fn(int $id): bool => $id > 0
+        )));
+
         if (empty($schemeIds)) {
             return [];
         }
 
-        // Fetch beneficiary profile attributes in a single query
+        // 1. Uploaded non-rejected physical documents from beneficiary_documents
+        $uploadedRows = $this->db->select(
+            "SELECT DISTINCT bd.document_type_id, dt.code, dt.name
+               FROM beneficiary_documents bd
+               INNER JOIN document_types dt ON dt.id = bd.document_type_id
+              WHERE bd.beneficiary_id = :beneficiary_id
+                AND bd.verification_status <> 'Rejected'
+                AND dt.is_active = 1",
+            ['beneficiary_id' => $beneficiaryId]
+        );
+        $uploadedTypeIds = [];
+        $uploadedCanonKeys = [];
+        foreach ($uploadedRows as $ur) {
+            $uploadedTypeIds[(int) $ur['document_type_id']] = true;
+            $canonKey = $this->canonicalDocumentKey(
+                (int) $ur['document_type_id'],
+                (string) ($ur['code'] ?? ''),
+                (string) ($ur['name'] ?? '')
+            );
+            $uploadedCanonKeys[$canonKey] = true;
+        }
+
+        // 2. Beneficiary core Aadhaar presence
+        $benRow = $this->db->selectOne(
+            'SELECT has_aadhaar, aadhaar_last4, aadhaar_hash
+               FROM beneficiaries
+              WHERE id = :id
+              LIMIT 1',
+            ['id' => $beneficiaryId]
+        );
+        $beneficiaryHasAadhaar = $benRow !== null && (
+            (int) ($benRow['has_aadhaar'] ?? 0) === 1
+            || trim((string) ($benRow['aadhaar_last4'] ?? '')) !== ''
+            || trim((string) ($benRow['aadhaar_hash'] ?? '')) !== ''
+        );
+
+        // 3. Beneficiary profile attributes (explicit document availability answers)
         $attrRows = $this->db->select(
             'SELECT attribute_key, value_text, value_bool
                FROM beneficiary_profile_attributes
@@ -461,16 +570,16 @@ class EligibleSchemesService
 
         $beneficiaryAttributes = [];
         foreach ($attrRows as $row) {
-            $beneficiaryAttributes[$row['attribute_key']] = $row;
+            $beneficiaryAttributes[strtolower(trim((string) $row['attribute_key']))] = $row;
         }
 
-        // Fetch required documents for all eligible schemes in a single query with named bindings
+        // 4. Required documents for all requested schemes
         $bindings = [];
         $placeholders = [];
-        foreach (array_values($schemeIds) as $idx => $sid) {
+        foreach ($schemeIds as $idx => $sid) {
             $param = 'sid_' . $idx;
             $placeholders[] = ':' . $param;
-            $bindings[$param] = (int) $sid;
+            $bindings[$param] = $sid;
         }
         $placeholderStr = implode(',', $placeholders);
 
@@ -486,7 +595,7 @@ class EligibleSchemesService
              INNER JOIN document_types dt ON dt.id = sd.document_type_id
              WHERE sd.scheme_id IN ({$placeholderStr})
                AND dt.is_active = 1
-             ORDER BY sd.scheme_id ASC, sd.is_mandatory DESC, sd.sort_order ASC, dt.name ASC",
+             ORDER BY sd.scheme_id ASC, sd.is_mandatory DESC, sd.sort_order ASC, dt.name ASC, sd.id ASC",
             $bindings
         );
 
@@ -499,31 +608,63 @@ class EligibleSchemesService
         $schemeDocumentsMap = [];
         foreach ($schemeIds as $schemeId) {
             $docsForScheme = $docsByScheme[$schemeId] ?? [];
-            $available = [];
-            $missing = [];
+            $requiredByCanon = [];
 
             foreach ($docsForScheme as $doc) {
-                $code = strtoupper(trim((string) $doc['code']));
-                $isAvailable = $this->isDocumentAvailable($code, $beneficiaryAttributes);
+                $docTypeId = (int) $doc['document_type_id'];
+                $rawCode = (string) ($doc['code'] ?? '');
+                $cleanName = (string) preg_replace('/\s+/', ' ', trim((string) ($doc['document_name'] ?? '')));
+                $canonCode = $this->canonicalCode($rawCode, $cleanName);
+                $canonKey = $this->canonicalDocumentKey($docTypeId, $canonCode, $cleanName);
+                $isMandatory = ((int) $doc['is_mandatory'] === 1);
+                $displayCode = $canonCode !== '' ? $canonCode : strtoupper(trim($rawCode));
+                $displayName = $canonCode === 'BANK_DETAILS' ? 'Bank Account Details' : $cleanName;
+                $isPreferredBankRow = ($canonCode === 'BANK_DETAILS' && strtoupper(trim($rawCode)) === 'BANK_DETAILS');
 
-                $docItem = [
-                    'document_type_id' => (int) $doc['document_type_id'],
-                    'code'             => $code,
-                    'document_name'    => $doc['document_name'],
-                    'is_mandatory'     => (bool) ((int) $doc['is_mandatory'] === 1),
+                $isAvailable = $this->isDocumentAvailable(
+                    $docTypeId,
+                    $canonCode,
+                    $canonKey,
+                    $uploadedTypeIds,
+                    $uploadedCanonKeys,
+                    $beneficiaryHasAadhaar,
+                    $beneficiaryAttributes
+                );
+
+                if (isset($requiredByCanon[$canonKey])) {
+                    // Merge duplicate rows: preserve mandatory flag, prefer BANK_DETAILS row ID, and keep available=true if any match holds
+                    $requiredByCanon[$canonKey]['is_mandatory'] = $requiredByCanon[$canonKey]['is_mandatory'] || $isMandatory;
+                    $requiredByCanon[$canonKey]['is_available'] = $requiredByCanon[$canonKey]['is_available'] || $isAvailable;
+                    if ($isPreferredBankRow) {
+                        $requiredByCanon[$canonKey]['document_type_id'] = $docTypeId;
+                        $requiredByCanon[$canonKey]['code'] = 'BANK_DETAILS';
+                        $requiredByCanon[$canonKey]['document_name'] = 'Bank Account Details';
+                    }
+                    continue;
+                }
+
+                $requiredByCanon[$canonKey] = [
+                    'document_type_id' => $docTypeId,
+                    'code'             => $displayCode,
+                    'document_name'    => $displayName,
+                    'is_mandatory'     => $isMandatory,
                     'is_available'     => $isAvailable,
                 ];
+            }
 
-                if ($isAvailable) {
-                    $available[] = $docItem;
-                } else {
-                    $missing[] = $docItem;
+            $availableByCanon = [];
+            foreach ($requiredByCanon as $canonKey => $docItem) {
+                if ($docItem['is_available']) {
+                    $availableByCanon[$canonKey] = $docItem;
                 }
             }
 
+            // Missing Documents = Required Documents minus Available Documents
+            $missingByCanon = array_diff_key($requiredByCanon, $availableByCanon);
+
             $schemeDocumentsMap[$schemeId] = [
-                'available_documents' => $available,
-                'missing_documents'   => $missing,
+                'available_documents' => array_values($availableByCanon),
+                'missing_documents'   => array_values($missingByCanon),
             ];
         }
 
@@ -531,33 +672,159 @@ class EligibleSchemesService
     }
 
     /**
-     * Determine whether a document is available based on beneficiary profile attributes.
+     * Keep top-level `missing_documents` aligned with `documents`:
+     * any document present in `available_documents` must never appear in `missing_documents`,
+     * and remaining missing document names are deduplicated by canonical identity.
      */
-    private function isDocumentAvailable(string $code, array $beneficiaryAttributes): bool
+    private function reconcileTopMissingDocuments(array $ruleMissingNames, ?array $documents): array
     {
-        $code = strtoupper(trim($code));
-
-        if (!isset(self::DOCUMENT_ATTRIBUTE_MAP[$code])) {
-            return false;
+        if ($documents === null) {
+            return array_values(array_unique(array_filter(array_map('trim', $ruleMissingNames))));
         }
 
-        $mappedKeys = (array) self::DOCUMENT_ATTRIBUTE_MAP[$code];
+        $availableDocs = $documents['available_documents'] ?? [];
+        $missingDocs = $documents['missing_documents'] ?? [];
+
+        $availableCanonKeys = [];
+        $availableNormNames = [];
+        foreach ($availableDocs as $avail) {
+            $availName = (string) preg_replace('/\s+/', ' ', trim((string) ($avail['document_name'] ?? '')));
+            $canonKey = $this->canonicalDocumentKey(
+                isset($avail['document_type_id']) ? (int) $avail['document_type_id'] : null,
+                (string) ($avail['code'] ?? ''),
+                $availName
+            );
+            $availableCanonKeys[$canonKey] = true;
+            if ($availName !== '') {
+                $availableNormNames[strtolower($availName)] = true;
+            }
+        }
+
+        $resultByCanon = [];
+        $seenNormNames = [];
+        foreach ($missingDocs as $miss) {
+            $name = (string) preg_replace('/\s+/', ' ', trim((string) ($miss['document_name'] ?? '')));
+            if ($name === '') {
+                continue;
+            }
+            $normName = strtolower($name);
+            $canonKey = $this->canonicalDocumentKey(
+                isset($miss['document_type_id']) ? (int) $miss['document_type_id'] : null,
+                (string) ($miss['code'] ?? ''),
+                $name
+            );
+            if (isset($availableCanonKeys[$canonKey]) || isset($availableNormNames[$normName])) {
+                continue;
+            }
+            if (!isset($resultByCanon[$canonKey]) && !isset($seenNormNames[$normName])) {
+                $resultByCanon[$canonKey] = ($canonKey === 'code:BANK_DETAILS') ? 'Bank Account Details' : $name;
+                $seenNormNames[$normName] = true;
+                if ($canonKey === 'code:BANK_DETAILS') {
+                    $seenNormNames['bank account details'] = true;
+                }
+            }
+        }
+
+        foreach ($ruleMissingNames as $rawName) {
+            $name = (string) preg_replace('/\s+/', ' ', trim((string) $rawName));
+            if ($name === '') {
+                continue;
+            }
+            $normName = strtolower($name);
+            $canonKey = $this->canonicalDocumentKey(null, '', $name);
+            if (isset($availableCanonKeys[$canonKey]) || isset($availableNormNames[$normName])) {
+                continue;
+            }
+            if (!isset($resultByCanon[$canonKey]) && !isset($seenNormNames[$normName])) {
+                $resultByCanon[$canonKey] = ($canonKey === 'code:BANK_DETAILS') ? 'Bank Account Details' : $name;
+                $seenNormNames[$normName] = true;
+                if ($canonKey === 'code:BANK_DETAILS') {
+                    $seenNormNames['bank account details'] = true;
+                }
+            }
+        }
+
+        return array_values($resultByCanon);
+    }
+
+    private function canonicalCode(string $rawCode, string $cleanName): string
+    {
+        $code = strtoupper((string) preg_replace('/\s+/', '_', trim($rawCode)));
+        if ($code !== '' && isset(self::CODE_ALIASES[$code])) {
+            return self::CODE_ALIASES[$code];
+        }
+        if ($code !== '') {
+            return $code;
+        }
+        $normName = strtolower((string) preg_replace('/\s+/', ' ', trim($cleanName)));
+        return self::NAME_TO_CANON_CODE[$normName] ?? '';
+    }
+
+    private function canonicalDocumentKey(?int $documentTypeId, string $code, string $name): string
+    {
+        $canonCode = $this->canonicalCode($code, $name);
+        if ($canonCode !== '') {
+            return 'code:' . $canonCode;
+        }
+        $normName = strtolower((string) preg_replace('/\s+/', ' ', trim($name)));
+        if ($normName !== '') {
+            return 'name:' . $normName;
+        }
+        return 'id:' . (int) ($documentTypeId ?? 0);
+    }
+
+    /**
+     * Determine whether a required scheme document is genuinely available via:
+     * 1. Uploaded non-rejected file in `beneficiary_documents`, or
+     * 2. Explicit Aadhaar presence on `beneficiaries`, or
+     * 3. Document availability attribute in `beneficiary_profile_attributes`
+     *    (`has_bank_account = Yes` satisfies `BANK_DETAILS`, not `BANK_PASSBOOK`).
+     */
+    private function isDocumentAvailable(
+        int $docTypeId,
+        string $canonCode,
+        string $canonKey,
+        array $uploadedTypeIds,
+        array $uploadedCanonKeys,
+        bool $beneficiaryHasAadhaar,
+        array $beneficiaryAttributes
+    ): bool {
+        if ($docTypeId > 0 && isset($uploadedTypeIds[$docTypeId])) {
+            return true;
+        }
+        if (isset($uploadedCanonKeys[$canonKey])) {
+            return true;
+        }
+
+        if ($canonCode === 'AADHAAR' && $beneficiaryHasAadhaar) {
+            return true;
+        }
+
+        $mappedKeys = isset(self::DOCUMENT_ATTRIBUTE_MAP[$canonCode])
+            ? (array) self::DOCUMENT_ATTRIBUTE_MAP[$canonCode]
+            : [];
+
+        if ($canonCode !== '' && !isset(self::DOCUMENT_ATTRIBUTE_MAP[$canonCode])) {
+            $slug = strtolower($canonCode);
+            $mappedKeys[] = 'doc_' . $slug;
+            $mappedKeys[] = $slug . '_available';
+        }
 
         foreach ($mappedKeys as $attrKey) {
-            if (!isset($beneficiaryAttributes[$attrKey])) {
+            $normKey = strtolower(trim((string) $attrKey));
+            if (!isset($beneficiaryAttributes[$normKey])) {
                 continue;
             }
 
-            $attr = $beneficiaryAttributes[$attrKey];
+            $attr = $beneficiaryAttributes[$normKey];
 
-            // Check boolean column
             if (isset($attr['value_bool']) && $attr['value_bool'] !== null) {
                 if ((int) $attr['value_bool'] === 1) {
                     return true;
                 }
+                continue;
             }
 
-            // Check text column
             if (isset($attr['value_text']) && $attr['value_text'] !== null) {
                 $val = strtoupper(trim((string) $attr['value_text']));
                 if (in_array($val, ['YES', '1', 'TRUE', 'Y'], true)) {

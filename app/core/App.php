@@ -101,6 +101,9 @@ class App
                 ]);
                 if (!Config::get('app.debug')) {
                     while (ob_get_level() > 0) { ob_end_clean(); }
+                    if (isset($this->request) && $this->request->isAjax()) {
+                        Response::json(['success' => false, 'message' => 'A server error occurred. Please try again.'], 500);
+                    }
                     Response::abort(500, 'A fatal error occurred. The administrator has been notified.');
                 }
             }
