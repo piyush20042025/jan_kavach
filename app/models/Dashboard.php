@@ -150,9 +150,7 @@ class Dashboard extends Model
                     SUM(a.initiated_date  IS NOT NULL) AS initiated,
                     SUM(a.submission_date IS NOT NULL) AS submitted,
                     SUM(a.approval_date   IS NOT NULL) AS approved,
-                    SUM(a.benefit_received = 1)        AS benefited,
-                    SUM(st.code = "REJECTED")          AS rejected,
-                    COALESCE(SUM(a.benefit_amount), 0) AS benefit_total
+                    SUM(st.code = "REJECTED")          AS rejected
                FROM beneficiary_scheme_applications a
                JOIN application_statuses st ON st.id = a.status_id
                JOIN beneficiaries b ON b.id = a.beneficiary_id
@@ -160,15 +158,155 @@ class Dashboard extends Model
             $bindings
         ) ?: [];
 
+        $benefits = $this->benefitsReceivedTotals($filters);
+
         return [
             'total_applications'      => (int)($row['total'] ?? 0),
             'applications_initiated'  => (int)($row['initiated'] ?? 0),
             'applications_submitted'  => (int)($row['submitted'] ?? 0),
             'applications_approved'   => (int)($row['approved'] ?? 0),
             'applications_rejected'   => (int)($row['rejected'] ?? 0),
-            'benefits_received_count' => (int)($row['benefited'] ?? 0),
-            'benefit_amount_total'    => (float)($row['benefit_total'] ?? 0),
+            'benefits_received_count' => $benefits['count'],
+            'benefit_amount_total'    => $benefits['amount'],
         ];
+    }
+
+    /**
+     * Aggregate confirmed Benefits Received and total received amount across all
+     * coordinators, districts, and states within the signed-in user's scope.
+     */
+    private function benefitsReceivedTotals(array $filters): array
+    {
+        [$sql, $bindings] = $this->buildBenefitsReceivedQuery($filters, false);
+        $row = $this->db->selectOne($sql, $bindings) ?: [];
+
+        return [
+            'count'  => (int)($row['benefited'] ?? 0),
+            'amount' => round((float)($row['benefit_total'] ?? 0), 2),
+        ];
+    }
+
+    /**
+     * State-wise confirmed Benefits Received counts and amounts, keyed by state_id.
+     * Reuses the exact same confirmation, deduplication, and scope rules as
+     * `benefitsReceivedTotals()` so dashboard and report totals always match.
+     *
+     * @return array<int, array{count: int, amount: float}>
+     */
+    public function benefitsReceivedByState(array $filters = []): array
+    {
+        [$sql, $bindings] = $this->buildBenefitsReceivedQuery($filters, true);
+        $rows = $this->db->select($sql, $bindings);
+
+        $byState = [];
+        foreach ($rows as $row) {
+            $stateId = (int)($row['state_id'] ?? 0);
+            if ($stateId <= 0) {
+                continue;
+            }
+            $byState[$stateId] = [
+                'count'  => (int)($row['benefited'] ?? 0),
+                'amount' => round((float)($row['benefit_total'] ?? 0), 2),
+            ];
+        }
+
+        return $byState;
+    }
+
+    /**
+     * Shared query builder combining:
+     * 1. Confirmed application benefits (`beneficiary_scheme_applications` + `benefits_received`)
+     * 2. Genuine coordinator follow-up completions (`mobile_scheme_followups.status = 'Complete'`)
+     * Deduplicated per unique `(beneficiary_id, scheme_id)` pair so overlapping
+     * records are never double-counted and pre-enrollment already-applied survey
+     * markers (`received_amount = 0`, `notes = 'Already applied prior to enrollment'`)
+     * are excluded.
+     *
+     * @return array{0: string, 1: array}
+     */
+    private function buildBenefitsReceivedQuery(array $filters, bool $groupByState): array
+    {
+        [$scopeSql, $bindings] = Scope::clause('b');
+        $outerWhere = [$scopeSql, 'b.deleted_at IS NULL', 's.deleted_at IS NULL'];
+        $appWhere   = ['a.deleted_at IS NULL', "st.code <> 'REJECTED'", "(a.benefit_received = 1 OR st.code = 'BENEFIT_RECEIVED' OR EXISTS (SELECT 1 FROM benefits_received br_chk WHERE br_chk.application_id = a.id))"];
+        $msfWhere   = ["msf.status = 'Complete'", "(COALESCE(msf.received_amount, 0) > 0 OR TRIM(COALESCE(msf.notes, '')) <> 'Already applied prior to enrollment')"];
+
+        if (!empty($filters['state_id'])) {
+            $outerWhere[] = 'b.state_id = :br_state';
+            $bindings['br_state'] = (int)$filters['state_id'];
+        }
+        if (!empty($filters['district_id'])) {
+            $outerWhere[] = 'b.district_id = :br_district';
+            $bindings['br_district'] = (int)$filters['district_id'];
+        }
+        if (!empty($filters['scheme_id'])) {
+            $outerWhere[] = 'u.scheme_id = :br_scheme';
+            $bindings['br_scheme'] = (int)$filters['scheme_id'];
+        }
+        if (!empty($filters['field_user_id'])) {
+            $outerWhere[] = 'b.field_user_id = :br_field_user';
+            $bindings['br_field_user'] = (int)$filters['field_user_id'];
+        }
+        if (!empty($filters['date_from'])) {
+            $appWhere[] = 'DATE(a.created_at) >= :br_a_from';
+            $msfWhere[] = 'DATE(msf.created_at) >= :br_m_from';
+            $bindings['br_a_from'] = $filters['date_from'];
+            $bindings['br_m_from'] = $filters['date_from'];
+        }
+        if (!empty($filters['date_to'])) {
+            $appWhere[] = 'DATE(a.created_at) <= :br_a_to';
+            $msfWhere[] = 'DATE(msf.created_at) <= :br_m_to';
+            $bindings['br_a_to'] = $filters['date_to'];
+            $bindings['br_m_to'] = $filters['date_to'];
+        }
+
+        $includeMsf = true;
+        if (!empty($filters['status_id'])) {
+            $statusId = (int)$filters['status_id'];
+            $appWhere[] = 'a.status_id = :br_status';
+            $bindings['br_status'] = $statusId;
+            $benefitStatusId = (int)$this->db->scalar("SELECT id FROM application_statuses WHERE code = 'BENEFIT_RECEIVED' LIMIT 1");
+            $includeMsf = ($benefitStatusId > 0 && $statusId === $benefitStatusId);
+        }
+
+        $appSql = "SELECT a.beneficiary_id,
+                          a.scheme_id,
+                          GREATEST(
+                              COALESCE(a.benefit_amount, 0),
+                              COALESCE((SELECT SUM(br.amount) FROM benefits_received br WHERE br.application_id = a.id), 0)
+                          ) AS app_amount,
+                          0.00 AS msf_amount
+                     FROM beneficiary_scheme_applications a
+                     JOIN application_statuses st ON st.id = a.status_id
+                    WHERE " . implode(' AND ', $appWhere);
+
+        $msfSql = "SELECT msf.beneficiary_id,
+                          msf.scheme_id,
+                          0.00 AS app_amount,
+                          COALESCE(msf.received_amount, 0) AS msf_amount
+                     FROM mobile_scheme_followups msf
+                    WHERE " . implode(' AND ', $msfWhere);
+
+        $unionSql = $includeMsf ? ($appSql . ' UNION ALL ' . $msfSql) : $appSql;
+
+        $selectCols = $groupByState
+            ? 'b.state_id, COUNT(*) AS benefited, COALESCE(SUM(u.pair_amount), 0) AS benefit_total'
+            : 'COUNT(*) AS benefited, COALESCE(SUM(u.pair_amount), 0) AS benefit_total';
+        $groupClause = $groupByState ? ' GROUP BY b.state_id' : '';
+
+        $sql = "SELECT {$selectCols}
+                  FROM (
+                      SELECT combined.beneficiary_id,
+                             combined.scheme_id,
+                             GREATEST(MAX(combined.app_amount), MAX(combined.msf_amount)) AS pair_amount
+                        FROM ({$unionSql}) combined
+                       GROUP BY combined.beneficiary_id, combined.scheme_id
+                  ) u
+                  JOIN beneficiaries b ON b.id = u.beneficiary_id
+                  JOIN schemes s ON s.id = u.scheme_id
+                 WHERE " . implode(' AND ', $outerWhere) . $groupClause;
+
+        return [$sql, $bindings];
     }
 
     // =================================================================

@@ -7,6 +7,7 @@ use JanKavach\Core\Response;
 use JanKavach\Core\Scope;
 use JanKavach\Libraries\Exporter;
 use JanKavach\Models\Application;
+use JanKavach\Models\Dashboard;
 use JanKavach\Models\Geography;
 use JanKavach\Models\Master;
 use JanKavach\Models\User;
@@ -363,10 +364,18 @@ class ReportController extends Controller
     {
         [$scopeSql, $bindings] = Scope::clause('b');
         $where = [$scopeSql, 'b.deleted_at IS NULL'];
+        if (!empty($filters['state_id'])) {
+            $where[] = 'b.state_id = :f_state';
+            $bindings['f_state'] = (int)$filters['state_id'];
+        }
+        if (!empty($filters['district_id'])) {
+            $where[] = 'b.district_id = :f_district';
+            $bindings['f_district'] = (int)$filters['district_id'];
+        }
         $this->applyDateRange($where, $bindings, $filters, 'b.registration_date');
 
         $rows = $this->db->select(
-            'SELECT st.name AS state_name, st.state_code,
+            'SELECT st.id AS state_id, st.name AS state_name, st.state_code,
                     COUNT(b.id) AS beneficiaries,
                     SUM(b.assessment_status = "Completed") AS assessed,
                     SUM(b.gender = "Female") AS female,
@@ -380,16 +389,21 @@ class ReportController extends Controller
                     (SELECT COUNT(*) FROM beneficiary_scheme_applications a
                       WHERE a.state_id = st.id AND a.submission_date IS NOT NULL AND a.deleted_at IS NULL) AS submitted,
                     (SELECT COUNT(*) FROM beneficiary_scheme_applications a
-                      WHERE a.state_id = st.id AND a.approval_date IS NOT NULL AND a.deleted_at IS NULL) AS approved,
-                    (SELECT COUNT(*) FROM beneficiary_scheme_applications a
-                      WHERE a.state_id = st.id AND a.benefit_received = 1 AND a.deleted_at IS NULL) AS benefited,
-                    (SELECT COALESCE(SUM(br.amount),0) FROM benefits_received br WHERE br.state_id = st.id) AS benefit_amount
+                      WHERE a.state_id = st.id AND a.approval_date IS NOT NULL AND a.deleted_at IS NULL) AS approved
                FROM beneficiaries b
                JOIN states st ON st.id = b.state_id
               WHERE ' . implode(' AND ', $where) . '
               GROUP BY st.id ORDER BY beneficiaries DESC',
             $bindings
         );
+
+        $benefitsByState = (new Dashboard())->benefitsReceivedByState($filters);
+        foreach ($rows as &$r) {
+            $sid = (int)$r['state_id'];
+            $r['benefited']      = $benefitsByState[$sid]['count']  ?? 0;
+            $r['benefit_amount'] = $benefitsByState[$sid]['amount'] ?? 0.0;
+        }
+        unset($r);
 
         $columns = [
             'State'                 => 'state_name',

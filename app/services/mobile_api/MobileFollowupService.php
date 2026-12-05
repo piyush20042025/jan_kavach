@@ -1157,6 +1157,9 @@ class MobileFollowupService
                 if ($status === 'Complete') {
                     $appUpdate['benefit_received'] = 1;
                     $appUpdate['benefit_date']     = $benefitReceivedDate;
+                    if ($receivedAmount > 0) {
+                        $appUpdate['benefit_amount'] = $receivedAmount;
+                    }
                 }
                 $this->db->update('beneficiary_scheme_applications', $appUpdate, ['id' => $applicationId]);
 
